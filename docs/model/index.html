@@ -6,7 +6,7 @@
 <title>Character studio · Multiple Universe</title>
 <link rel="icon" href="../icon.png">
 <link rel="stylesheet" href="../art.css">
-<link rel="stylesheet" href="./v13/gallery.css">
+<link rel="stylesheet" href="./v13/gallery.css?v=13.1">
 <script type="importmap">{"imports":{"three":"./v13/lib/three.module.min.js"}}</script>
 </head>
 <body>
@@ -18,7 +18,7 @@
 <main>
 <section id="stage" aria-label="3D motion preview">
 <canvas aria-label="Drag to rotate the selected character"></canvas>
-<div class="stamp"><span id="serial">01</span> / 05</div>
+<div class="stamp"><span id="serial">06</span> / 09</div>
 <div class="camera"><button id="view">Face</button><button id="above">Above</button><button id="reset">Full body</button></div>
 <output id="loading" aria-live="polite">Loading the character…</output>
 <div class="timeline">
@@ -29,25 +29,30 @@
 </div>
 </section>
 <article>
-<div class="eyebrow">CHARACTER STUDIO &nbsp; / &nbsp; V13.0</div>
-<h1 id="title">Rookie <em>萌新</em></h1>
+<div class="eyebrow">CHARACTER STUDIO &nbsp; / &nbsp; V13.1</div>
+<h1 id="title">Kaimouse <em>铠鼠</em></h1>
 <div id="cast" aria-label="Character"></div>
 <h2>Motion</h2>
 <div id="moves" aria-label="Choose a motion"></div>
+<label class="more" for="more">Motion library<select id="more"><option value="">19 more clips</option></select></label>
 <p id="credit"></p>
-<h2>Download <span id="name">Rookie</span></h2>
+<h2>Download <span id="name">Kaimouse</span></h2>
 <div id="files"></div>
 <p>GLB includes 27 clips. VRM 0.x is the avatar only. Open the editable rig or the high-poly sculpt in Blender 4.5.</p>
-<a href="https://github.com/nekobyran/multiple-universe-core-v7/releases/tag/v13.0" class="all">All files and release notes ↗</a>
+<a href="https://github.com/nekobyran/multiple-universe-core-v7/releases" class="all">All files and release notes ↗</a>
 </article>
 </main>
 <section class="details">
 <div class="eyebrow">MODEL SHEETS</div>
-<h2>Five characters in the same scale</h2>
+<h2>Nine characters at the same scale</h2>
+<a href="v13/ensemble.png"><img loading="lazy" src="v13/ensemble.png" alt="Nine rigged characters on a shared ground plane"></a>
+<h2>New characters at the same scale</h2>
+<a href="v13/new-cast.png"><img loading="lazy" src="v13/new-cast.png" alt="Kaimouse, Heavy, Firefly and Pilot standing side by side"></a>
+<h2>The original five</h2>
 <a href="v13/lineup.png"><img loading="lazy" src="v13/lineup.png" alt="All five character models standing together"></a>
-<p>Drag to orbit, scroll or pinch to zoom. The web preview uses lighter textures. The downloadable GLB retains the original materials and 19 further clips.</p>
+<p>Drag to rotate and scroll or pinch to zoom. Face and Above follow the head. Select a motion from the library to load the remaining clips. For Firefly, try Takeoff, Hover and Land to see both pairs of wings in motion.</p>
 <p><a href="v7.1.html">Core-chan V7.1 studio ↗</a> · <a href="https://github.com/nekobyran/multiple-universe-core-v7/blob/main/MOTIONS.md">Motion credits ↗</a> · <a href="https://creativecommons.org/licenses/by-nc/4.0/">CC BY-NC 4.0 · Non-commercial use only ↗</a></p>
 </section>
 <footer>Local Blender reconstruction <a href="https://github.com/nekobyran/multiple-universe-core-v7">Source and credits ↗</a></footer>
-<script type="module" src="./v13/gallery.js"></script>
+<script type="module" src="./v13/gallery.js?v=13.1"></script>
 </body></html>

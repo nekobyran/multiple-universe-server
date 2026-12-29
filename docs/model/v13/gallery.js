@@ -7,14 +7,25 @@ const cast = [
   ['phantom', 'Phantom', '幻灵'],
   ['nightingale', 'Nightingale', '夜莺'],
   ['wind', 'Wind', '风声'],
-  ['web', 'Web', '网虫']
+  ['web', 'Web', '网虫'],
+  ['mouse', 'Kaimouse', '铠鼠'],
+  ['heavy', 'Heavy', '大家伙'],
+  ['firefly', 'Firefly', '火萤'],
+  ['pilot', 'Pilot', '铁驭']
 ]
 const motions = [
   ['Idle', 'Idle'], ['StudioWalk', 'Studio walk'], ['Pirouette', 'Pirouette'],
   ['PortDeBras', 'Port de bras'], ['Charleston', 'Charleston'],
   ['Walk', 'Walk'], ['Run', 'Run'], ['Expression', 'Expressions']
 ]
-const release = 'https://github.com/nekobyran/multiple-universe-core-v7/releases/download/v13.0/'
+const release = 'https://github.com/nekobyran/multiple-universe-core-v7/releases/download/'
+const library = [
+  ['Sprint', 'Sprint'], ['Turn_L','Turn left'], ['Turn_R','Turn right'],
+  ['Strafe_L','Step left'], ['Strafe_R','Step right'], ['Backstep','Backstep'],
+  ['Jump','Jump'], ['Crouch','Crouch'], ['CrouchIdle','Crouched idle'], ['Rise','Stand up'],
+  ['Takeoff','Takeoff'], ['Hover','Hover'], ['Fly','Fly'], ['Land','Land'], ['Talk','Talk'],
+  ['Start','Start walking'], ['Stop','Stop walking'], ['RunStart','Start running'], ['RunStop','Stop running']
+]
 const el = id => document.getElementById(id)
 const canvas = document.querySelector('canvas')
 const status = el('loading')
@@ -41,6 +52,10 @@ function buttons(parent, options, onClick) {
     const button = document.createElement('button')
     button.dataset.key = key
     button.textContent = label
+    if (parent === 'cast') {
+      const actor = cast.find(item => item[0] === key)
+      button.title = key === 'mouse' ? '铠鼠 · 凯鼠' : actor[2]
+    }
     button.onclick = () => onClick(key)
     el(parent).append(button)
   }
@@ -67,7 +82,7 @@ function character(key) {
     ['Blender', key+'.blend'], ['High-poly', 'high-'+key+'.blend']]) {
     const link = document.createElement('a')
     link.textContent = label
-    link.href = release + 'mu13-' + file
+    link.href = release + (i < 5 ? 'v13.0/' : 'v13.1/') + 'mu13-' + file
     el('files').append(link)
   }
 }
@@ -105,11 +120,13 @@ function frame(mode) {
   close = mode !== 'body'
   if (!model) return
   const dancing = ['Pirouette', 'PortDeBras', 'Charleston'].includes(selected)
-  const span = close ? .27 : dancing ? 1.46 : 1.36
-  const fit = Math.min(1, camera.aspect / (close ? .98 : dancing ? 1 : .66))
+  const airborne = ['Takeoff', 'Land', 'Hover', 'Jump', 'Fly'].includes(selected)
+  const wide = ['firefly', 'heavy'].includes(document.body.dataset.actor)
+  const span = close ? .31 : airborne ? 1.76 : dancing ? 1.48 : 1.36
+  const fit = Math.min(1, camera.aspect / (close ? .90 : dancing ? 1 : wide ? .83 : .71))
   const distance = height * span / (2 * Math.tan(camera.fov * Math.PI / 360) * fit)
   if (close) follow()
-  else controls.target.set(0, height * (dancing ? .53 : .49), 0)
+  else controls.target.set(0, height * (airborne ? .69 : dancing ? .53 : .49), 0)
   camera.position.copy(controls.target)
   camera.position.z += distance
   if (mode === 'above') {
@@ -136,19 +153,72 @@ function showTime() {
   el('count').textContent = animation.time.toFixed(1) + ' s'
 }
 
-function motion(key) {
+async function fillLibrary(mesh, key, signal) {
+  const response = await fetch(new URL('./' + key + '.motion', import.meta.url), { signal })
+  if (!response.ok) throw new Error('HTTP ' + response.status)
+  const raw = await new Response(response.body.pipeThrough(new DecompressionStream('deflate'))).arrayBuffer()
+  const size = new DataView(raw).getUint32(0, true)
+  const metadata = JSON.parse(new TextDecoder().decode(new Uint8Array(raw, 4, size)))
+  const data = new Float32Array(raw, 4 + size)
+  const names = new Map()
+  mesh.traverse(obj => { if (obj.userData.name) names.set(obj.userData.name, obj.name) })
+  const types = {
+    rotation: ['quaternion', THREE.QuaternionKeyframeTrack],
+    translation: ['position', THREE.VectorKeyframeTrack],
+    weights: ['morphTargetInfluences', THREE.NumberKeyframeTrack]
+  }
+  for (const [title, [timing, tracks]] of Object.entries(metadata)) {
+    const times = data.subarray(...timing)
+    const endpoints = Float32Array.of(times[0], times.at(-1))
+    const result = tracks.map(([node, kind, a, b, fixed]) => {
+      const [property, Track] = types[kind]
+      return new Track(names.get(node) + '.' + property, fixed ? endpoints : times, data.subarray(a,b))
+    })
+    mesh.animations.push(new THREE.AnimationClip(title, -1, result))
+  }
+}
+
+let importing
+async function motion(key) {
   selected = key
   press('moves', key)
+  el('more').value = library.some(item => item[0] === key) ? key : ''
   const cmu = ['StudioWalk', 'Pirouette', 'PortDeBras', 'Charleston'].includes(key)
   el('credit').textContent = cmu ? 'CMU Graphics Lab  ·  Motion capture' : 'Multiple Universe  ·  Character animation'
   if (!model) return
+  if (!model.animations.some(clip => clip.name === key)) {
+    const source = model
+    el('credit').textContent = 'Loading motion library…'
+    try {
+      importing ??= fillLibrary(model, document.body.dataset.actor, request.signal)
+      await importing
+    } catch (error) {
+      if (source !== model) return
+      importing = null
+      if (key !== selected) return
+      console.error(error)
+      await motion(animation?.getClip().name || 'Idle')
+      el('credit').textContent = 'Could not load this motion. Select it again to retry.'
+      el('more').value = ''
+      return
+    }
+    if (source !== model || key !== selected) return
+    el('credit').textContent = 'Multiple Universe  ·  Character animation'
+  }
   mixer.stopAllAction()
   const clip = THREE.AnimationClip.findByName(model.animations, key)
   animation = mixer.clipAction(clip).reset().play()
   mixer.update(0)
+  document.body.dataset.motion = key
+  if (location.protocol !== 'file:') {
+    const url = new URL(location.href)
+    url.searchParams.set('actor', document.body.dataset.actor)
+    url.searchParams.set('motion', key)
+    history.replaceState(null, '', url)
+  }
   time.max = clip.duration
   showTime()
-  frame(key === 'Expression' ? 'face' : preset === 'above' ? 'above' : 'body')
+  frame(['Expression', 'Talk'].includes(key) ? 'face' : preset === 'above' ? 'above' : 'body')
 }
 
 function playback() {
@@ -160,6 +230,9 @@ async function load(key) {
   if (request) request.abort()
   const pending = new AbortController()
   request = pending
+  importing = null
+  delete document.body.dataset.motion
+  delete document.body.dataset.actor
   character(key)
   overlay('Loading ' + el('name').textContent + '…')
   play.disabled = time.disabled = true
@@ -168,9 +241,10 @@ async function load(key) {
     mixer.uncacheRoot(model)
     clearAvatar(model)
     model = mixer = head = animation = null
+    renderer.clear()
   }
   try {
-    const res = await fetch(new URL('./' + key + '.glb', import.meta.url), {signal: pending.signal})
+    const res = await fetch(new URL('./' + key + '.glb?v=13.1', import.meta.url), {signal: pending.signal})
     if (!res.ok) throw new Error('HTTP ' + res.status)
     const bytes = await res.arrayBuffer()
     if (pending.signal.aborted) return
@@ -188,14 +262,15 @@ async function load(key) {
     scene.add(model)
     model.updateMatrixWorld(true)
     head = model.getObjectByName('Head')
-    height = head.getWorldPosition(focus).y / .856
+    height = gltf.parser.json.extras?.height || head.getWorldPosition(focus).y / .856
     controls.minDistance = height * .19
     controls.maxDistance = height * 6
     mixer = new THREE.AnimationMixer(model)
-    motion(selected)
+    document.body.dataset.actor = key
+    await motion(selected)
+    if (pending.signal.aborted) return
     play.disabled = time.disabled = false
     overlay()
-    document.body.dataset.actor = key
   } catch (e) {
     if (e.name === 'AbortError') return
     console.error(e)
@@ -206,10 +281,12 @@ async function load(key) {
 function init() {
   buttons('cast', cast, load)
   buttons('moves', motions, motion)
+  for (const [key, label] of library) el('more').add(new Option(label, key))
+  el('more').onchange = e => motion(e.target.value || 'Idle')
   const param = new URLSearchParams(location.search)
-  const key = cast.find(c => c[0] === param.get('actor'))?.[0] || cast[0][0]
+  const key = cast.find(c => c[0] === param.get('actor'))?.[0] || 'mouse'
   character(key)
-  motion(motions.find(c => c[0] === param.get('motion'))?.[0] || 'Idle')
+  motion([...motions, ...library].find(c => c[0] === param.get('motion'))?.[0] || 'Idle')
   try {
     renderer = new THREE.WebGLRenderer({canvas, alpha: true, antialias: true})
   } catch (error) {

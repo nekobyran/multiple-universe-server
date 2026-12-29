@@ -61,6 +61,12 @@ button:focus-visible, a:focus-visible { outline:3px solid #1169a2; outline-offse
 button:disabled { cursor:wait }
 #stage, article { min-width:0 }
 #time { width:0 }
+.more { display:inline-flex; align-items:center; gap:8px; margin-top:12px; font-size:14px }
+#more { padding:7px 9px; background:#fff; border:1px solid var(--line); border-radius:8px; color:var(--accent); font-weight:600 }
+#more:focus-visible { outline:3px solid #1169a2 }
+#title { font-size:clamp(32px,3.9vw,63px) }
+#title em { display:inline-block }
+@media (min-width:901px) and (max-height:850px) { header { height:70px } main { padding:16px 0 } h2 { margin-top:12px } article p { margin:7px 0 } }
 #credit { color:var(--accent); min-height:1.7em }
 @media(max-width:480px) {
   .stamp { font-size:12px; left:9px }
