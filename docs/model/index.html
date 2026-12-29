@@ -1,21 +1,53 @@
 <!doctype html>
-<html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Core-chan V7.1 · Multiple Universe</title>
-<link rel="icon" href="../icon.png"><link rel="stylesheet" href="../art.css"><link rel="stylesheet" href="studio.css">
-</head><body><header>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Character studio · Multiple Universe</title>
+<link rel="icon" href="../icon.png">
+<link rel="stylesheet" href="../art.css">
+<link rel="stylesheet" href="./v13/gallery.css">
+<script type="importmap">{"imports":{"three":"./v13/lib/three.module.min.js"}}</script>
+</head>
+<body>
+<header>
 <a class="brand" href="../server/"><img src="../icon.png" alt="">MULTIPLE UNIVERSE</a>
-<nav><a href="../server/">Server</a><a aria-current="page" href="./">Model</a></nav>
-<a class="code" href="https://github.com/nekobyran/multiple-universe-core-v7">GitHub ↗</a></header>
-<main><article><div class="eyebrow">CHARACTER STUDY &nbsp; / &nbsp; 07</div>
-<h1>Core-chan <em>V7.1</em></h1><p>Drag to orbit. Scroll or pinch to zoom. Choose Face for a closer look at the eyes, profile and floating headpieces.</p>
-<div class="controls"><button data-view="body" aria-pressed="true">Full body</button><button data-view="face" aria-pressed="false">Face</button><button data-view="back" aria-pressed="false">Back</button><button id="orbit">Pause orbit</button></div>
-<a class="primary" href="https://github.com/nekobyran/multiple-universe-core-v7/releases/latest">Get the model ↗</a>
-<a class="license" href="https://creativecommons.org/licenses/by-nc/4.0/deed.en">Attribution–NonCommercial 4.0</a></article>
-<div id="studio"><div class="number" aria-hidden="true">07</div><canvas aria-label="Interactive 3D model of Core-chan V7.1"></canvas><output aria-live="polite">Loading the model</output></div></main>
-<section class="views"><div class="eyebrow">TURNAROUND &nbsp; / &nbsp; 07</div>
-<h2>Character details</h2><a href="views.png"><img src="views.png" loading="lazy" alt="Front, side, rear and portrait views of Core-chan"></a>
-<h2>A softer gaze</h2><p>The revised upper eyelid follows the curve of the iris. Compare the front view, profile and closed eyes in V7 and V7.1.</p>
-<a href="eyes.png"><img loading="lazy" src="eyes.png" alt="Eyes in V7 and V7.1"></a></section>
-<footer><a href="../server/">Server ↗</a><a href="https://github.com/nekobyran/multiple-universe-core-v7">Source files and screenshots ↗</a></footer>
-<script type="module" src="studio.js"></script></body></html>
+<nav><a href="../server/">Server</a><a aria-current="page" href="./">Models</a></nav>
+<a class="code" href="https://github.com/nekobyran/multiple-universe-core-v7">GitHub ↗</a>
+</header>
+<main>
+<section id="stage" aria-label="3D motion preview">
+<canvas aria-label="Drag to rotate the selected character"></canvas>
+<div class="stamp"><span id="serial">01</span> / 05</div>
+<div class="camera"><button id="view">Face</button><button id="above">Above</button><button id="reset">Full body</button></div>
+<output id="loading" aria-live="polite">Loading the character…</output>
+<div class="timeline">
+<button id="play" disabled>Pause</button>
+<input type="range" id="time" aria-label="Motion time" min="0" max="1" step="0.001" value="0" disabled>
+<span id="count">0.0 s</span>
+<select id="speed" aria-label="Playback speed"><option value="0.5">0.5×</option><option selected value="1">1×</option><option value="1.5">1.5×</option></select>
+</div>
+</section>
+<article>
+<div class="eyebrow">CHARACTER STUDIO &nbsp; / &nbsp; V13.0</div>
+<h1 id="title">Rookie <em>萌新</em></h1>
+<div id="cast" aria-label="Character"></div>
+<h2>Motion</h2>
+<div id="moves" aria-label="Choose a motion"></div>
+<p id="credit"></p>
+<h2>Download <span id="name">Rookie</span></h2>
+<div id="files"></div>
+<p>GLB includes 27 clips. VRM 0.x is the avatar only. Open the editable rig or the high-poly sculpt in Blender 4.5.</p>
+<a href="https://github.com/nekobyran/multiple-universe-core-v7/releases/tag/v13.0" class="all">All files and release notes ↗</a>
+</article>
+</main>
+<section class="details">
+<div class="eyebrow">MODEL SHEETS</div>
+<h2>Five characters in the same scale</h2>
+<a href="v13/lineup.png"><img loading="lazy" src="v13/lineup.png" alt="All five character models standing together"></a>
+<p>Drag to orbit, scroll or pinch to zoom. The web preview uses lighter textures. The downloadable GLB retains the original materials and 19 further clips.</p>
+<p><a href="v7.1.html">Core-chan V7.1 studio ↗</a> · <a href="https://github.com/nekobyran/multiple-universe-core-v7/blob/main/MOTIONS.md">Motion credits ↗</a> · <a href="https://creativecommons.org/licenses/by-nc/4.0/">CC BY-NC 4.0 · Non-commercial use only ↗</a></p>
+</section>
+<footer>Local Blender reconstruction <a href="https://github.com/nekobyran/multiple-universe-core-v7">Source and credits ↗</a></footer>
+<script type="module" src="./v13/gallery.js"></script>
+</body></html>
