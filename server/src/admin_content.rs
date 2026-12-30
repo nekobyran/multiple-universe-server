@@ -28,6 +28,8 @@ use crate::admin_store::{self as store, StoreError};
 
 #[path = "admin_content_reports.rs"]
 mod report_handlers;
+#[path = "admin_room_provider.rs"]
+mod room_provider;
 
 const MAX_LOADING_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const CLIENT_LOADING_NOTE: &str = "current.json 同时写 image（资源逻辑名）与 image_file（loading/uploads 实体）。客户端的 local_loading_art 把 image_file 复制到 xfile.get_res_root_path()/picked_image/，再按 picked_image/<name> 交给原 load_bg，因此上传图不需要重打 ui.npk；image 只在没有 image_file 时按 ui.npk 逻辑名加载。改动随数据包（assets/private_server/loading）进入 APK 后生效。";
@@ -61,7 +63,10 @@ pub(crate) fn router() -> Router<Arc<AdminState>> {
             get(loading_pack_file),
         )
         .merge(report_handlers::router())
+        .merge(room_provider::router())
+        .route("/admin/population", get(population))
         .route("/notices", get(notices).post(create_notice))
+        .route("/notices/preview", post(preview_notice))
         .route(
             "/notices/{id}",
             get(notice_detail)
@@ -1210,6 +1215,27 @@ struct CreateNoticeBody {
     rewards: Value,
 }
 
+async fn preview_notice(
+    Extension(actor): Extension<Actor>,
+    body: Result<Json<CreateNoticeBody>, JsonRejection>,
+) -> Result<Json<Value>, Response> {
+    if !actor.role.can_manage_content() {
+        return Err(forbidden("notices"));
+    }
+    let Json(notice) = body.map_err(json_rejection)?;
+    let rendered = if notice.kind == "marquee" {
+        crate::announcement_rich::markdown_to_marquee(&notice.body_markdown)
+    } else {
+        crate::announcement_rich::markdown_to_mail_body(&notice.body_markdown)
+    };
+    Ok(Json(json!({
+        "title": notice.title,
+        "plain": rendered.plain,
+        "markup": rendered.markup,
+        "notes": rendered.notes,
+    })))
+}
+
 async fn create_notice(
     State(state): State<Arc<AdminState>>,
     Extension(actor): Extension<Actor>,
@@ -1379,16 +1405,32 @@ async fn notice_history(
 
 // -------------------------------------------------------------- settings ----
 
+/// Keep background counters independent of resource sampling and purge operations.
+async fn population(
+    State(state): State<Arc<AdminState>>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Json<Value>, Response> {
+    if !actor.role.can_moderate_players() {
+        return Err(forbidden("population"));
+    }
+    let database = Arc::clone(&state);
+    let total = blocking(move || {
+        database.with_admin(|db| store::search_players(db, None, false, 0, 1).map(|(_, total)| total))
+    }).await?.map_err(store_error)?;
+    let live = crate::admin_live::live_view(&state).await?;
+    let fresh = live.is_fresh(now_seconds());
+    Ok(Json(json!({
+        "total": total,
+        "online": fresh.then_some(live.online_count()),
+        "rooms": fresh.then_some(live.room_count()),
+        "not_in_room": fresh.then_some(live.not_in_room()),
+        "live_snapshot": fresh,
+        "live_at": fresh.then(|| live.generated_at()).flatten(),
+    })))
+}
+
 fn default_settings() -> Map<String, Value> {
-    let mut login = Map::new();
-    login.insert("invite_code_required".to_owned(), json!(false));
-    login.insert("verification_required".to_owned(), json!(false));
-    let mut map = Map::new();
-    map.insert("login".to_owned(), Value::Object(login));
-    map.insert("general".to_owned(), json!({}));
-    map.insert("moderation".to_owned(), json!({}));
-    map.insert("features".to_owned(), json!({}));
-    map
+    crate::server_rules::Rules::defaults().as_object().unwrap().clone()
 }
 
 async fn read_settings(
@@ -1414,7 +1456,7 @@ async fn read_settings(
     }
     Ok(Json(json!({
         "settings": Value::Object(merged),
-        "categories": ["general", "login", "moderation", "features"],
+        "categories": ["general", "login", "game", "moderation", "features"],
     })))
 }
 
@@ -1447,6 +1489,7 @@ async fn put_settings(
     let values = body.values.clone();
     blocking(move || {
         state.with_admin(|connection| -> Result<_, StoreError> {
+            crate::server_rules::Rules::validate(&category, &values)?;
             store::put_settings(connection, &category, &values, &name, now_seconds())?;
             store::audit(
                 connection,

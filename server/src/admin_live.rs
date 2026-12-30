@@ -1,11 +1,11 @@
 //! Live rooms, live chat and queued room commands for the admin console.
 //!
 //! The game runtime owns the real room and chat state and publishes it at
-                                                                                 //! only reads that snapshot; a missing or broken snapshot yields empty lists and
+                                                                                  //! only reads that snapshot; a missing or broken snapshot yields empty lists and
 //! `null` counters instead of invented data.
 //!
 //! Operator actions never touch a live room directly. Every write appends one
-                                                                               //! actor) and answers `queued`; the runtime performs the action. Appends are
+                                                                                //! actor) and answers `queued`; the runtime performs the action. Appends are
 //! serialized by one process-wide lock and written as a complete line.
 
 // Axum handlers return `Response` on error; the size is the framework type.
@@ -1319,7 +1319,7 @@ async fn room_members_view(
 
 /// `GET /api/admin/commands/{command_id}` — did the live runtime execute it?
 ///
-                                                                                  /// (`live_snapshot::CommandResult`); a command that is only present in
+                                                                                   /// (`live_snapshot::CommandResult`); a command that is only present in
 /// `admin-commands.jsonl` is still queued. Ids are compared as whole strings,
 /// never by prefix.
 async fn command_status(

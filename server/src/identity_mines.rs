@@ -55,8 +55,25 @@ impl IdentityCore {
                             emitter.pose.pos = flight.position;
                             emitter.pose.velocity = flight.velocity;
                             emitter.pose.frame_cnt = emitter.pose.frame_cnt.wrapping_add(1);
-                            if let Some(MinePlacementEnd::Landed { position, .. }) = flight.end {
+                            if let Some(end) = flight.end
+                                && room.match_type() == 800 && room.map_scene_id() == 118
+                                && self.native_physics_qa.is_some_and(|qa| qa.player.get() as u64 == emitter.owner)
+                            {
+                                let state = match end {
+                                    MinePlacementEnd::Landed { .. } => "landed",
+                                    MinePlacementEnd::Blocked { .. } => "blocked",
+                                    MinePlacementEnd::Expired { .. } => "expired",
+                                    MinePlacementEnd::OutOfRange { .. } => "outside",
+                                };
+                                super::identity_native_physics_qa::trial_projectile(
+                                    Some(emitter.weapon_type), flight.position, state,
+                                );
+                            }
+                            if let Some(MinePlacementEnd::Landed { position, normal }) = flight.end {
                                 let landing = MineLanding {
+                                    block_guid: emitter.block,
+                                    block_hash: mine.shot.weapon_hash(),
+                                    skin: emitter.skin,
                                     scene_id: room.scene_id(),
                                     projectile_guid: emitter.guid,
                                     indicator_guid: crate::world::next_entity_guid(),
@@ -69,6 +86,10 @@ impl IdentityCore {
                                     Ok(()) => {
                                         emitter.pose.grounded = 1;
                                         emitter.pose.in_contact = 1;
+                                        add(mine.shot.mine_contact(
+                                            emitter.owner, emitter.block, emitter.guid,
+                                            position, normal.unwrap_or([0.0, 1.0, 0.0]),
+                                        ));
                                         add(arena_messages::physics_full(
                                             emitter.guid,
                                             &emitter.pose,

@@ -4,6 +4,7 @@ use super::*;
 pub(super) enum LobbyRoomReturn {
     Spectator(u64),
     Join(Vec<u8>),
+    Invite(u64),
     Match(u16),
 }
 
@@ -85,6 +86,19 @@ impl IdentityCore {
                 crate::capture_spectator::encode_room_operation_failure(2903),
             )]);
         }
+        if lobby.online_native_admission(room_id, game.player)
+            .map_err(IdentityError::Store)? == Some(false)
+        {
+            return Ok(vec![encoded_response(
+                crate::capture_spectator::encode_room_operation_failure(2903),
+            )]);
+        }
+        if !self.rotary_lobby_compatible(room_id, game.ticket) {
+            return Ok(vec![
+                identity_rotary::rotary_error("房间成员的转轴能力不兼容")?,
+                encoded_response(crate::capture_spectator::encode_room_operation_failure(2903)),
+            ]);
+        }
 
         // Match the spectator return flow: finish this request only after the
         // client's home-scene ACK. Reuse the original join handler at that point.
@@ -115,6 +129,33 @@ impl IdentityCore {
                 crate::capture_spectator::encode_room_operation_failure(2903),
             )]);
         };
+        if lobby.online_native_admission(room.id, game.player)
+            .map_err(IdentityError::Store)? == Some(false)
+        {
+            return Ok(vec![encoded_response(
+                crate::capture_spectator::encode_room_operation_failure(2903),
+            )]);
+        }
+        if !self.rotary_lobby_compatible(room.id, game.ticket) {
+            return Ok(vec![
+                identity_rotary::rotary_error("房间成员的转轴能力不兼容")?,
+                encoded_response(crate::capture_spectator::encode_room_operation_failure(2903)),
+            ]);
+        }
+        let already_member = lobby
+            .member_room(game.player)
+            .map_err(IdentityError::Store)?
+            == Some(room.id);
+        let granted = self.room_join_grants
+            .get(&(room.id, game.player.get() as u64))
+            .is_some_and(|until| *until > Instant::now());
+        if !already_member && !granted
+            && lobby.room_password_required(room.id)
+                .map_err(IdentityError::Store)? {
+            return Ok(vec![encoded_response(
+                crate::capture_spectator::encode_room_operation_failure(2903),
+            )]);
+        }
         if !lobby
             .enter_waiting_room(game.player, &game.ticket, room.id)
             .map_err(IdentityError::Store)?
@@ -131,6 +172,8 @@ impl IdentityCore {
                 .set_seat(game.player, target_seat - 1)
                 .map_err(IdentityError::Store)?;
         }
+        self.room_join_grants
+            .remove(&(room.id, game.player.get() as u64));
         let Some(state) = self.room_state_info(room.id)? else {
             return Err(IdentityError::WrongPhase);
         };
@@ -144,5 +187,57 @@ impl IdentityCore {
             Some(game.ticket),
         )?);
         Ok(output)
+    }
+
+    /// Game4838 is the original room-owner "请离房间" action.
+    pub(super) fn game_room_kick_player(
+        &mut self,
+        game: &mut GameSession,
+        payload: &[u8],
+    ) -> Result<Vec<ClearFrame>, IdentityError> {
+        let mut input = Reader::new(payload);
+        let target = input.u64()?;
+        input.finish()?;
+        let actor = game.player.get() as u64;
+        let failure = crate::capture_spectator::encode_room_operation_failure(4838);
+        let fail = || Ok::<_, IdentityError>(vec![encoded_response(failure.clone())]);
+        if game.phase != Phase::GameConnected || target == 0 || target == actor {
+            return fail();
+        }
+        let Some(lobby) = self.lobby.as_ref() else {
+            return fail();
+        };
+        let Some(room_id) = lobby.member_room(game.player).map_err(IdentityError::Store)?
+        else {
+            return fail();
+        };
+        if lobby.custom_room(room_id).map_err(IdentityError::Store)?.is_none() {
+            return fail();
+        }
+        let Some(snapshot) = lobby.snapshot(room_id).map_err(IdentityError::Store)? else {
+            return fail();
+        };
+        if snapshot.owner != actor
+            || (!snapshot.members.contains(&target) && !snapshot.watchers.contains(&target))
+        {
+            return fail();
+        }
+        match self.kick_lobby_member(room_id, target) {
+            Ok(_) => {
+                // The active owner is outside game_sessions while dispatching
+                // this request. Other members already received the broadcast.
+                let state = self.room_state_info(room_id)?
+                    .ok_or(IdentityError::WrongPhase)?;
+                Ok(vec![
+                    encoded_response(crate::capture_spectator::encode_room_member_status(&state)),
+                    encoded_response(crate::capture_spectator::encode_sync_room_info(
+                        crate::capture_spectator::ROOM_SYNC_ON_BACK_TO_LOBBY,
+                        &state,
+                    ).map_err(|_| IdentityError::Protocol)?),
+                    encoded_response(crate::capture_spectator::encode_change_room_status(state.room_status)),
+                ])
+            }
+            Err(_) => fail(),
+        }
     }
 }

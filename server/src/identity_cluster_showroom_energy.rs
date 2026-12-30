@@ -1,4 +1,4 @@
-//! Cluster energy owned by one live room member.
+//! Non-switch ultimate energy owned by one live room member.
 //!
 //! The 402 preview and pk_battle variant use their own recovered rows.
 //! Reset after an accepted non-switch cast is private compatibility policy.
@@ -19,9 +19,39 @@ const SHOWROOM_PER_SECOND: f32 = 50.0;
 const PK_PER_SECOND: f32 = 0.16;
 const PK_PER_DAMAGE: f32 = 0.0005;
 
+#[derive(Clone, Copy, PartialEq)]
+struct Rates {
+    second: f32,
+    damage: f32,
+    kill: f32,
+}
+
+// info_ult_skill rows, indexed by the actual single_train skill, not the
+// similarly named preview variants. Each requires a full 100 units.
+fn training_rates(kind: u32) -> Option<Rates> {
+    let (second, damage, kill) = match kind {
+        1204050 => (5.0, 0.002, 20.0),
+        1204060 => (0.5, 0.002, 20.0),
+        1204070 => (5.0, 0.002, 40.0),
+        2013010 => (0.6, 0.002, 8.6),
+        2013020 => (0.54, 0.0018, 7.74),
+        2013030 => (0.8, 0.002, 17.2),
+        3104020 => (0.8, 0.002, 17.2),
+        3111040 => (0.78, 0.0026, 11.18),
+        3111041 => (50.0, 0.002, 8.6),
+        _ => return None,
+    };
+    Some(Rates { second, damage, kill })
+}
+
+pub(crate) fn training_ultimate(mode: u16, kind: u32) -> bool {
+    mode == 400 && training_rates(kind).is_some()
+}
+
 struct Entry {
     owner: u64,
     blocks: Vec<u64>,
+    rates: Rates,
     energy: CopyEnergy,
 }
 
@@ -41,18 +71,33 @@ fn live_equipment(
     room: &ArenaRoom,
     catalog: &CombatCatalog,
     ticket: MemberId,
-) -> Option<(u64, Vec<u64>, f32)> {
+) -> Option<(u64, Vec<u64>, Rates)> {
     if !room.accepting_entrants
         || (matches!(room.match_type(), 1200..=1202) && room.copy_tanks.is_active(ticket))
     {
         return None;
     }
+    let member = room.members.get(&ticket)?;
     let (physical, skill, rate) = match room.match_type() {
-        402 => (SHOWROOM_TYPE, SHOWROOM_TYPE, SHOWROOM_PER_SECOND),
-        1200..=1202 => (WEAPON_TYPE, VARIANT_SKILL, PK_PER_SECOND),
+        400 => {
+            let mut equipped = member.plan.plan.iter().filter_map(|block| {
+                training_rates(block.block_type).map(|rates| (block.block_type, rates))
+            });
+            let (kind, rates) = equipped.next()?;
+            // Multiple copies share one meter. Never combine distinct skills.
+            if equipped.any(|(other, _)| other != kind) {
+                return None;
+            }
+            (kind, kind, rates)
+        }
+        402 => (SHOWROOM_TYPE, SHOWROOM_TYPE, Rates {
+            second: SHOWROOM_PER_SECOND, damage: 0.0, kill: 0.0,
+        }),
+        1200..=1202 => (WEAPON_TYPE, VARIANT_SKILL, Rates {
+            second: PK_PER_SECOND, damage: PK_PER_DAMAGE, kill: 0.0,
+        }),
         _ => return None,
     };
-    let member = room.members.get(&ticket)?;
     let owner = member.player.id.get() as u64;
     if !member.entered
         || member.dismantled
@@ -86,15 +131,16 @@ impl RoomShowroomEnergy {
         self.entries.remove(&ticket);
     }
 
-    fn entry(&mut self, ticket: MemberId, owner: u64, blocks: Vec<u64>, rate: f32, now: Instant) -> &mut Entry {
+    fn entry(&mut self, ticket: MemberId, owner: u64, blocks: Vec<u64>, rate: Rates, now: Instant) -> &mut Entry {
         let changed = self.entries.get(&ticket).is_none_or(|entry| {
-            entry.owner != owner || entry.blocks != blocks || entry.energy.per_second != rate
+            entry.owner != owner || entry.blocks != blocks || entry.rates != rate
         });
         if changed {
             self.entries.insert(ticket, Entry {
                 owner,
                 blocks,
-                energy: CopyEnergy::new(now, rate),
+                rates: rate,
+                energy: CopyEnergy::new(now, rate.second),
             });
         }
         self.entries.get_mut(&ticket).expect("entry just established")
@@ -118,7 +164,7 @@ impl RoomShowroomEnergy {
         let mut frames = Vec::new();
         for (ticket, owner, blocks, rate) in eligible {
             let changed = self.entries.get(&ticket).is_none_or(|entry| {
-                entry.owner != owner || entry.blocks != blocks || entry.energy.per_second != rate
+                entry.owner != owner || entry.blocks != blocks || entry.rates != rate
             });
             let entry = self.entry(ticket, owner, blocks, rate, now);
             let before = entry.energy.amount;
@@ -133,17 +179,17 @@ impl RoomShowroomEnergy {
         frames
     }
 
-    /// Credit only actual non-shield HP dealt by this pk_battle owner.
-    /// The row has no kill bonus. Nothing is credited to a 402 preview.
+    /// Only room-settled HP and kills count. A 402 preview has no hit credit.
     pub(crate) fn credit_settlement(
         &mut self,
         room: &ArenaRoom,
         catalog: &CombatCatalog,
         attacker: u64,
         damage: u32,
+        kills: u32,
         now: Instant,
     ) -> Vec<ArenaFrame> {
-        if damage == 0 || !matches!(room.match_type(), 1200..=1202) {
+        if (damage == 0 && kills == 0) || !matches!(room.match_type(), 400 | 1200..=1202) {
             return Vec::new();
         }
         let Some(ticket) = room.members.iter().find_map(|(&ticket, member)| {
@@ -154,10 +200,14 @@ impl RoomShowroomEnergy {
         let Some((owner, blocks, rate)) = live_equipment(room, catalog, ticket) else {
             return Vec::new();
         };
+        let credit = damage as f32 * rate.damage + kills as f32 * rate.kill;
+        if credit == 0.0 {
+            return Vec::new();
+        }
         let entry = self.entry(ticket, owner, blocks, rate, now);
         entry.energy.advance(now);
         let before = entry.energy.amount;
-        entry.energy.amount = (before + damage as f32 * PK_PER_DAMAGE).min(MAX_ENERGY);
+        entry.energy.amount = (before + credit).min(MAX_ENERGY);
         if entry.energy.amount == before {
             return Vec::new();
         }

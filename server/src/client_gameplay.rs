@@ -1,5 +1,5 @@
 //! Narrow strict decoders for observed client->server gameplay physics/input
-                                                                            //! array flag 0 => ULEB element count, `vector3` = 3x f32, `rotation` = 4x f32).
+                                                                             //! array flag 0 => ULEB element count, `vector3` = 3x f32, `rotation` = 4x f32).
 //!
 //! Message IDs are only meaningful inside the game group:
 //!   1024 s_state_sync(idx:u8[], value_vec:vector3[], value_uint64:u64[])

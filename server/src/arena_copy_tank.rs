@@ -1,9 +1,10 @@
 //! Domain rules for the temporary 3111060 vehicle.
 //!
-//! The 3111060 30-second buff and both per-second energy rates come from the
-//! recovered tables. Reusing that buff and duration for 3111061 is a private
-//! compatibility choice, not a measured original duration. The health and
-//! shield accounting are also private-server policy.
+//! The 3111060 duration is the literal `last_time=30.0` in `info_buff.nxs`
+//! row 3111060, and both per-second energy rates come from the recovered
+//! tables. Reusing that buff and duration for 3111061/3111062 is a private
+//! compatibility choice because those mode skill ids have no separate buff
+//! row. The health and shield accounting are also private-server policy.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ pub const DURATION: Duration = Duration::from_secs(30);
 pub const ENERGY_MAX: f32 = 100.0;
 pub const ENERGY_PER_SECOND: f32 = 0.5;
 pub const MODE_ENERGY_PER_SECOND: f32 = 50.0;
-pub const LOCK_DISTANCE: f32 = 1000.0;
+pub const LOCK_DISTANCE: f32 = combat::LONG_LOCK_RANGE;
 
 pub(crate) fn is_copy_block(block_type: u32) -> bool {
     matches!(block_type, BLOCK_TYPE | MODE_BLOCK_TYPE)

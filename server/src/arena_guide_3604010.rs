@@ -1,13 +1,15 @@
 //! Room-owned flight for the 3604010 locked-target weapon.
 //!
-//! `emit_3604010` supplies a four-second life, a 50,000-unit emitter range,
-//! and a one-second effect-time boundary. Its `force = 350` is not a proven
-//! flight speed. This server chooses speed 350 and a PI-radian/second turn
-//! rate, reusing the existing fixed-step missile and centre-line scene sweep.
+//! `emit_3604010` supplies `force = 350`, `max_distance = 50,000`, a
+//! four-second life, and a one-second effect-time boundary. The component
+//! inherits `component_weapon._bullet_shoot`, which multiplies the action
+//! force and distance by `TANK_LEN_SCALE`. The initial speed is therefore
+//! 3,500 and the range is 500,000 scene units. Steering uses a
+//! PI-radian/second turn rate in the existing fixed-step centre-line sweep.
 //! The table's size-15/15/50 cuboid is not represented by that sweep.
 //!
-//! The native lock table allows one target, a 1,000-unit range, and at least
-//! 0.1 seconds of locking. The server has no lock-start event with which to
+//! The lock task permits 1,000 metres, one target and at least 0.1 seconds of locking.
+//! The server has no lock-start event with which to
 //! verify that duration. Losing eligibility or line of sight
 //! permanently stops steering, and the projectile continues straight. Both
 //! that choice and the absence of any HP damage are separate from the static
@@ -23,11 +25,12 @@ use crate::munitions::{
 };
 
 pub(crate) const WEAPON_TYPE: u32 = 3_604_010;
-pub(crate) const LOCK_RANGE: f32 = 1_000.0;
+pub(crate) const LOCK_RANGE: f32 = crate::arena::combat::LONG_LOCK_RANGE;
 pub(crate) const MIN_LOCK_TIME: Duration = Duration::from_millis(100);
 pub(crate) const EFFECT_TIME: Duration = Duration::from_secs(1);
 pub(crate) const LIFETIME: Duration = Duration::from_secs(4);
-pub(crate) const PRIVATE_SPEED: f32 = 350.0;
+pub(crate) const NATIVE_SPEED: f32 = 3_500.0;
+pub(crate) const NATIVE_MAX_RANGE: f32 = 500_000.0;
 pub(crate) const PRIVATE_TURN_RATE: f32 = std::f32::consts::PI;
 
 /// The caller classifies an actual first contact using the live block state.
@@ -89,9 +92,9 @@ pub(crate) fn timeout_actions() -> &'static [&'static str] {
 pub(crate) fn guide_spec() -> MunitionSpec {
     MunitionSpec {
         kind: MunitionKind::Missile,
-        speed: PRIVATE_SPEED,
+        speed: NATIVE_SPEED,
         turn_rate: PRIVATE_TURN_RATE,
-        max_range: 50_000.0,
+        max_range: NATIVE_MAX_RANGE,
         lifetime: LIFETIME.as_secs_f32(),
         // Any vehicle can intercept the projectile. Damage eligibility is
         // checked separately against the room's current combat rules.
@@ -393,7 +396,7 @@ impl GuideFlight {
                             .map(|axis| (point[axis] - start[axis]).powi(2))
                             .sum::<f32>()
                             .sqrt();
-                        let fraction = (f64::from(distance) / (f64::from(PRIVATE_SPEED) * step))
+                        let fraction = (f64::from(distance) / (f64::from(NATIVE_SPEED) * step))
                             .clamp(0.0, 1.0);
                         self.age += step * fraction;
                         self.position = point;

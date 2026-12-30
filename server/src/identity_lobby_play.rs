@@ -61,6 +61,7 @@ struct PlayState {
 #[derive(Default)]
 pub(super) struct LobbyPlaySchedule {
     entries: BTreeMap<(RoomId, u64), PlayState>,
+    population: BTreeMap<RoomId, BTreeSet<([u8; 32], u64, i64)>>,
 }
 
 struct Candidate {
@@ -82,7 +83,85 @@ fn point_at(pos: [f32; 3]) -> Option<PlayPoint> {
 }
 
 impl IdentityCore {
+    /// Synchronize the connected human population of each public lobby.
+    /// A scene ACK can force a snapshot to its own newly loaded client even
+    /// when it left and re-entered between two room ticks.
+    pub(in crate::identity) fn sync_lobby_population(
+        &mut self,
+        force_ticket: Option<[u8; 32]>,
+    ) -> Result<(), IdentityError> {
+        let mut lobbies = Vec::new();
+        for room_id in self.rooms.ids() {
+            let Some(room) = self.rooms.get(room_id) else {
+                continue;
+            };
+            if room.match_type() != 0
+                || room.lobby_room_id() != Some(crate::lobby_rooms::LOBBY_ROOM_ID)
+            {
+                continue;
+            }
+            let members = room
+                .members
+                .iter()
+                .filter_map(|(ticket, member)| {
+                    if !member.entered
+                        || matches!(member.participation, crate::arena::Participation::Observing(_))
+                    {
+                        return None;
+                    }
+                    let game = self.game_sessions.get(ticket)?.as_ref()?;
+                    (game.phase == Phase::GameConnected
+                        && game.arena == Some(room_id)
+                        && game.scene_id == room.scene_id()
+                        && game.player == member.player.id
+                        && game.disconnected_at.is_none()
+                        && game.outbox.is_some())
+                    .then_some((*ticket, game.generation, game.player.get()))
+                })
+                .collect::<BTreeSet<_>>();
+            lobbies.push((room_id, members));
+        }
+
+        let live_rooms = lobbies.iter().map(|(room_id, _)| *room_id).collect::<BTreeSet<_>>();
+        self.projection_schedule
+            .lobby_play
+            .population
+            .retain(|room_id, _| live_rooms.contains(room_id));
+        for (room_id, members) in lobbies {
+            let changed = self.projection_schedule.lobby_play.population.get(&room_id)
+                != Some(&members);
+            let recipients = members
+                .iter()
+                .filter_map(|(ticket, _, _)| {
+                    (changed || Some(*ticket) == force_ticket).then_some(*ticket)
+                })
+                .collect::<Vec<_>>();
+            if !recipients.is_empty() {
+                let count = members
+                    .iter()
+                    .map(|(_, _, player)| *player)
+                    .collect::<BTreeSet<_>>()
+                    .len();
+                let json = serde_json::json!({
+                    "__astracraft_private__": {"event": "lobby_population", "count": count}
+                })
+                .to_string();
+                let body = social_messages::encode_player_data(&json)
+                    .map_err(|_| IdentityError::Protocol)?;
+                for ticket in recipients {
+                    self.deliver(ticket, vec![body.clone()])?;
+                }
+            }
+            self.projection_schedule
+                .lobby_play
+                .population
+                .insert(room_id, members);
+        }
+        Ok(())
+    }
+
     pub(super) fn tick_lobby_play(&mut self, now: Instant) -> Result<(), IdentityError> {
+        self.sync_lobby_population(None)?;
         let mut social_rooms = BTreeSet::new();
         let mut candidates = Vec::new();
 

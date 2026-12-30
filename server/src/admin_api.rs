@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -230,6 +230,89 @@ pub(crate) fn penalty_json(penalty: &store::Penalty, now: i64) -> Value {
         "revoked_at": penalty.revoked_at,
         "active": penalty.active(now),
     })
+}
+
+pub(crate) fn penalty_destination(
+    kind: &str, scope: &str, supplied: Option<&str>, player: i64,
+) -> Result<Option<String>, StoreError> {
+    match (kind, scope) {
+        ("ban", "account") => Ok(Some(player.to_string())),
+        ("ban", "ip") => {
+            let ip = supplied.unwrap_or_default().trim().parse::<std::net::IpAddr>()
+                .map_err(|_| StoreError::Invalid("IP address"))?;
+            Ok(Some(ip.to_string()))
+        }
+        ("ban", "device") => supplied.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(|s| Some(s.to_owned())).ok_or(StoreError::Invalid("device identifier")),
+        _ => Ok(None),
+    }
+}
+
+pub(crate) enum PenaltyTargetError {
+    Store(StoreError),
+    Forbidden(&'static str),
+}
+
+impl From<StoreError> for PenaltyTargetError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<rusqlite::Error> for PenaltyTargetError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Store(StoreError::Storage(error))
+    }
+}
+
+impl From<AuthError> for PenaltyTargetError {
+    fn from(error: AuthError) -> Self {
+        match error {
+            AuthError::Storage(error) => Self::Store(StoreError::Storage(error)),
+            _ => Self::Store(StoreError::Invalid("administrator binding")),
+        }
+    }
+}
+
+pub(crate) fn penalty_target_error(failure: PenaltyTargetError) -> Response {
+    match failure {
+        PenaltyTargetError::Store(store_failure) => store_error(store_failure),
+        PenaltyTargetError::Forbidden(message) => {
+            error(StatusCode::FORBIDDEN, "forbidden", message)
+        }
+    }
+}
+
+pub(crate) fn ensure_penalty_target(
+    connection: &Connection,
+    actor: &Actor,
+    target_player_id: i64,
+) -> Result<(), PenaltyTargetError> {
+    let actor_admin_id: Option<i64> = connection
+        .query_row(
+            "SELECT id FROM admin_accounts WHERE username = ?1 COLLATE NOCASE AND enabled = 1",
+            [actor.name.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let actor_binding = match actor_admin_id {
+        Some(admin_id) => crate::admin_auth::binding_for_admin(connection, admin_id)?,
+        None => None,
+    };
+    if actor_binding.is_some_and(|binding| binding.player_id == target_player_id) {
+        return Err(PenaltyTargetError::Forbidden(
+            "cannot penalize your own bound player",
+        ));
+    }
+    let target_level = crate::admin_auth::binding_for_player(connection, target_player_id)?
+        .map(|binding| binding.admin_level())
+        .unwrap_or(0);
+    if target_level >= actor.role.admin_level() {
+        return Err(PenaltyTargetError::Forbidden(
+            "target administrator level is not lower than actor",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn live_snapshot(state: &AdminState) -> Option<store::LiveSnapshot> {
@@ -754,8 +837,9 @@ pub(crate) async fn delete_player(
     let path = state.db_path.clone();
     let name = actor.name.clone();
     let role = actor.role;
-    let purge_after = blocking(move || -> Result<_, StoreError> {
+    let purge_after = blocking(move || -> Result<_, PenaltyTargetError> {
         let connection = open_db(&path)?;
+        ensure_penalty_target(&connection, &actor, id)?;
         let purge_after = store::soft_delete_player(&connection, id, now_seconds())?;
         store::audit(
             &connection,
@@ -769,7 +853,7 @@ pub(crate) async fn delete_player(
         Ok(purge_after)
     })
     .await?
-    .map_err(store_error)?;
+    .map_err(penalty_target_error)?;
     Ok(Json(json!({
         "ok": true,
         "deleted": true,
@@ -791,8 +875,9 @@ async fn restore_player(
     let path = state.db_path.clone();
     let name = actor.name.clone();
     let role = actor.role;
-    blocking(move || -> Result<_, StoreError> {
+    blocking(move || -> Result<_, PenaltyTargetError> {
         let connection = open_db(&path)?;
+        ensure_penalty_target(&connection, &actor, id)?;
         store::restore_player(&connection, id)?;
         store::audit(
             &connection,
@@ -802,10 +887,11 @@ async fn restore_player(
             &format!("player:{id}"),
             &json!({}),
             now_seconds(),
-        )
+        )?;
+        Ok(())
     })
     .await?
-    .map_err(store_error)?;
+    .map_err(penalty_target_error)?;
     Ok(Json(json!({ "ok": true, "restored": true })))
 }
 
@@ -868,16 +954,13 @@ async fn create_penalty(
         Some(seconds) => Some(now + seconds),
         None => None,
     };
-    let target_value = body
-        .target_value
-        .clone()
-        .or_else(|| (body.kind == "ban" && body.scope == "account").then(|| id.to_string()));
+    let target_value = penalty_destination(&body.kind, &body.scope, body.target_value.as_deref(), id)
+        .map_err(store_error)?;
     let path = state.db_path.clone();
-    let name = actor.name.clone();
-    let role = actor.role;
-    let penalty = blocking(move || -> Result<_, StoreError> {
+    let penalty = blocking(move || -> Result<_, PenaltyTargetError> {
         let connection = open_db(&path)?;
         store::player(&connection, id)?;
+        ensure_penalty_target(&connection, &actor, id)?;
         let penalty = store::create_penalty(
             &connection,
             Some(id),
@@ -885,14 +968,14 @@ async fn create_penalty(
             &body.scope,
             target_value.as_deref(),
             body.reason.as_deref().unwrap_or(""),
-            &name,
+            &actor.name,
             now,
             expires_at,
         )?;
         store::audit(
             &connection,
-            &name,
-            role.as_str(),
+            &actor.name,
+            actor.role.as_str(),
             "player.penalty",
             &format!("player:{id}"),
             &json!({
@@ -906,7 +989,7 @@ async fn create_penalty(
         Ok(penalty)
     })
     .await?
-    .map_err(store_error)?;
+    .map_err(penalty_target_error)?;
     Ok((StatusCode::CREATED, Json(penalty_json(&penalty, now))).into_response())
 }
 

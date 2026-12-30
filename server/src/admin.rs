@@ -191,6 +191,8 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .merge(crate::group_chat::router())
         .merge(crate::clans::router())
         .merge(crate::room_capacity::router())
+        .merge(crate::save_archive_http::router())
+        .merge(crate::workbench_mods::router())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer,
@@ -200,10 +202,18 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
     let public: Router<Arc<AdminState>> = Router::new()
         .route("/lobby/rooms", get(lobby_rooms))
         .route("/lobby/join", post(lobby_join))
-        .route("/admin/login", post(crate::admin_api::login));
+        .route("/admin/login", post(crate::admin_api::login))
+        .merge(crate::workbench_mods::public_router());
     let index = state.web_root.join("index.html");
     Router::new()
         .route("/health", get(health))
+        .route("/online", post(online_room_request))
+        .route("/local-save", get(crate::save_archive_http::page))
+        .route("/local-save.js", get(crate::save_archive_http::script))
+        .route("/mods", get(crate::workbench_mods::page))
+        .route("/mods/", get(crate::workbench_mods::page))
+        .route("/mods.js", get(crate::workbench_mods::script))
+        .route("/mods.css", get(crate::workbench_mods::style))
         .nest("/api", public.merge(api))
         .fallback_service(
             tower_http::services::ServeDir::new(&state.web_root)
@@ -218,7 +228,7 @@ async fn response_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_SECURITY_POLICY,
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
             .parse().expect("constant CSP"));
     headers.insert(
         header::X_FRAME_OPTIONS,
@@ -332,6 +342,19 @@ fn log_lobby_rooms_error(stage: &'static str, error: &crate::players::PlayerStor
         }
         _ => crate::sqlite_diagnostics::log_fixed_event(stage, "store error"),
     }
+}
+
+async fn online_room_request(
+    State(state): State<Arc<AdminState>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    Json(request): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, Response> {
+    tokio::task::spawn_blocking(move || {
+        crate::online_discovery::dispatch(request, &state.db_path, peer.ip().is_loopback())
+    })
+    .await
+    .map(Json)
+    .map_err(|_| internal())
 }
 
 async fn lobby_rooms(
@@ -565,6 +588,10 @@ async fn update_player(
             "name must be 1..=64 bytes",
         ));
     }
+    let db = Arc::clone(&state);
+    crate::admin_api::blocking(move || db.with_admin(|connection| {
+        crate::admin_api::ensure_penalty_target(connection, &actor, id.get())
+    })).await?.map_err(crate::admin_api::penalty_target_error)?;
     let updated = tokio::task::spawn_blocking(move || -> Result<Player, StoreStep> {
         state.with_players(|store| {
             if let Some(name) = &body.name {
@@ -762,7 +789,7 @@ fn write_world(path: &Path, value: &Value) -> Result<(), ()> {
     std::fs::write(path, bytes).map_err(|_| ())
 }
 
-                                                                              /// when the server runs from a deployment subdirectory.
+                                                                               /// when the server runs from a deployment subdirectory.
 fn live_snapshot_path(config_dir: &Path) -> PathBuf {
     if let Some(explicit) = std::env::var_os("ASTRACRAFT_ADMIN_LIVE") {
         return PathBuf::from(explicit);
@@ -861,7 +888,9 @@ pub fn serve(game_config: &Path, access_profile: &Path, web_root: &Path) -> Resu
     let (app, listener, runtime) = prepare(game_config, access_profile, web_root, false, None)?;
     runtime.block_on(async move {
         let listener = tokio::net::TcpListener::from_std(listener).map_err(|_| AdminError::Io)?;
-        axum::serve(listener, app).await.map_err(|_| AdminError::Io)
+        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .await
+            .map_err(|_| AdminError::Io)
     })
 }
 
@@ -975,7 +1004,7 @@ fn start_embedded_on_port_inner(
         .name("embedded-admin".to_owned())
         .spawn(move || {
             runtime.block_on(async move {
-                let _ = axum::serve(listener, app)
+                let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                     .with_graceful_shutdown(async {
                         let _ = stopped.await;
                     })

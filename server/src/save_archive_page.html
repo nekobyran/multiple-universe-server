@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>完整存档</title>
+  <style>
+    :root {
+      --bg: #e7f2f9;
+      --surface: #f9fdff;
+      --surface-2: #e2f0f6;
+      --ink: #18323f;
+      --muted: #425d70;
+      --line: #99bac8;
+      --primary: #007f81;
+      --primary-ink: #fff;
+      --error: #b23a23;
+      --ok: #006e65;
+    }
+    header strong { color: var(--primary); font-style: italic; }
+    header a { margin-left: auto; color: var(--primary); padding: 6px 12px; }
+    button { clip-path: polygon(6px 0,100% 0,calc(100% - 6px) 100%,0 100%); }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: system-ui, "Noto Sans SC", sans-serif;
+      line-height: 1.5;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 14px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+    }
+    header strong { font-size: 20px; }
+    header span { color: var(--muted); font-size: 13px; }
+    main {
+      width: min(780px, 100%);
+      margin: 0 auto;
+      padding: 18px 16px 48px;
+    }
+    .card {
+      margin: 0 0 16px;
+      padding: 18px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+    }
+    .card h2 { margin: 0 0 4px; font-size: 18px; }
+    .card p { margin: 0 0 14px; color: var(--muted); }
+    label { display: block; margin: 0 0 7px; font-weight: 650; }
+    select, button, input {
+      min-height: 48px;
+      font: inherit;
+      border-radius: 12px;
+    }
+    select {
+      width: 100%;
+      padding: 0 12px;
+      color: var(--ink);
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 12px;
+    }
+    button {
+      padding: 0 18px;
+      border: 0;
+      background: var(--primary);
+      color: var(--primary-ink);
+      font-weight: 700;
+    }
+    button.secondary {
+      color: var(--ink);
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+    }
+    button.danger {
+      color: var(--primary-ink);
+      background: var(--error);
+    }
+    button:disabled {
+      cursor: not-allowed;
+      opacity: .45;
+    }
+    .file-input {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .summary {
+      display: none;
+      margin-top: 14px;
+      padding: 14px;
+      background: var(--surface-2);
+      border-radius: 14px;
+    }
+    .summary.visible { display: block; }
+    .summary strong { display: block; font-size: 16px; }
+    .summary dl {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px 18px;
+      margin: 12px 0 0;
+    }
+    .summary div { min-width: 0; }
+    .summary dt { color: var(--muted); font-size: 12px; }
+    .summary dd { margin: 0; font-variant-numeric: tabular-nums; }
+    .notice {
+      min-height: 44px;
+      margin: 0 0 16px;
+      padding: 11px 14px;
+      border-radius: 12px;
+      background: var(--surface-2);
+      color: var(--muted);
+      white-space: pre-wrap;
+    }
+    .notice.ok { color: var(--ok); }
+    .notice.error { color: var(--error); }
+    .hint { color: var(--muted); font-size: 13px; }
+    .safety {
+      padding-left: 20px;
+      margin: 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>完整存档</strong>
+    <span>.wxsave</span>
+    <a href="/">返回管理台</a>
+  </header>
+  <main>
+    <div id="notice" class="notice" role="status" aria-live="polite">正在读取本机玩家…</div>
+
+    <section class="card">
+      <h2>选择玩家</h2>
+      <p>完整档只替换所选玩家的游戏进度，不包含账号密码、登录凭据或设备编号。</p>
+      <label for="player">本机玩家</label>
+      <select id="player"></select>
+      <div class="actions">
+        <button id="export" type="button">导出完整档</button>
+        <button id="refresh" class="secondary" type="button">刷新</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>导入完整档</h2>
+      <p>先完整校验文件，再显示内容摘要。只有再次确认后才会写入；完成后请重新进入离线服。</p>
+      <input id="file" class="file-input" type="file" accept=".wxsave,application/gzip">
+      <button id="choose" class="secondary" type="button">选择 .wxsave 文件</button>
+      <div id="summary" class="summary"></div>
+      <div class="actions">
+        <button id="confirm" type="button" disabled>确认导入</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>撤销最近一次导入</h2>
+      <p id="undo-hint">正在检查可撤销副本…</p>
+      <div class="actions">
+        <button id="undo" class="danger" type="button" disabled>恢复导入前状态</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>保档规则</h2>
+      <ul class="safety">
+        <li>导入前自动写入独立可验证副本，位于数据库旁的 <code>save-rollbacks</code>。</li>
+        <li>压缩包损坏、字段未知、跨玩家或引用不完整时，直接拒绝且不写入。</li>
+        <li>不会覆盖整个应用目录，也不会读取或导出任何登录凭据。</li>
+      </ul>
+    </section>
+  </main>
+  <script src="/local-save.js"></script>
+</body>
+</html>

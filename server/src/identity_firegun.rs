@@ -8,12 +8,63 @@ use crate::arena::combat::{EquipmentControl, block_message, firegun, firegun_hit
 use crate::arena_infinite::{ArenaPhase, DamageSource};
 
 impl IdentityCore {
-    pub(super) fn tick_room_fireguns(&mut self, now: Instant) -> Result<(), IdentityError> {
-        for room_id in self.rooms.ids() {
-            let Some(room) = self.rooms.get(room_id) else {
+    pub(super) fn settle_firegun_pulse(
+        &mut self,
+        room_id: crate::arena::RoomId,
+        pulse: firegun_hit::FiregunPulse,
+        at: f64,
+    ) -> Result<(), IdentityError> {
+        for hit in pulse.hits {
+            let tick = self.room_hit_tick(
+                room_id,
+                hit.outcome,
+                DamageSource::shot_by(hit.attacker, hit.weapon_type),
+                at,
+            )?;
+            self.apply_arena_tick(room_id, None, tick)?;
+        }
+        for building in pulse.buildings {
+            let Some(hit) = self
+                .skill_placements
+                .get_mut(&room_id)
+                .and_then(|placed| placed.hit(building.guid, building.damage))
+            else {
                 continue;
             };
+            let frame = if hit.after_hp <= 0.0 {
+                if let Some(room) = self.rooms.get_mut(room_id) {
+                    room.remove_party_block_guid(building.guid);
+                }
+                Some(hit.item.destroy_frame())
+            } else {
+                placed_state_frame(&hit)
+            };
+            if let Some(frame) = frame {
+                self.broadcast_room(room_id, frame, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn tick_room_fireguns(&mut self, now: Instant) -> Result<(), IdentityError> {
+        for room_id in self.rooms.ids() {
+            let Some(room) = self.rooms.get_mut(room_id) else {
+                continue;
+            };
+            let members = &room.members;
+            let bots = &room.bots;
+            let expired = room.fireguns.expire_burns(now, |tank, guid| {
+                let health = members.values()
+                    .find(|member| member.player.id.get() as u64 == tank && member.entered && !member.dismantled)
+                    .map(|member| &member.health)
+                    .or_else(|| bots.health(tank));
+                health.is_some_and(|blocks| tank == guid ||
+                    blocks.values().any(|block| block.hp > 0 && block.block_guid == guid))
+            });
             let keys: Vec<_> = room.fireguns.keys().collect();
+            for frame in expired {
+                self.broadcast_room(room_id, frame, None)?;
+            }
             if keys.is_empty() {
                 continue;
             }
@@ -108,35 +159,7 @@ impl IdentityCore {
                     );
                 }
                 let at = unix_millis()? as f64 / 1000.0;
-                for hit in pulse.hits {
-                    let tick = self.room_hit_tick(
-                        room_id,
-                        hit.outcome,
-                        DamageSource::shot_by(hit.attacker, hit.weapon_type),
-                        at,
-                    )?;
-                    self.apply_arena_tick(room_id, None, tick)?;
-                }
-                for building in pulse.buildings {
-                    let Some(hit) = self
-                        .skill_placements
-                        .get_mut(&room_id)
-                        .and_then(|placed| placed.hit(building.guid, building.damage))
-                    else {
-                        continue;
-                    };
-                    let frame = if hit.after_hp <= 0.0 {
-                        if let Some(room) = self.rooms.get_mut(room_id) {
-                            room.remove_party_block_guid(building.guid);
-                        }
-                        Some(hit.item.destroy_frame())
-                    } else {
-                        placed_state_frame(&hit)
-                    };
-                    if let Some(frame) = frame {
-                        self.broadcast_room(room_id, frame, None)?;
-                    }
-                }
+                self.settle_firegun_pulse(room_id, pulse, at)?;
             }
         }
         Ok(())

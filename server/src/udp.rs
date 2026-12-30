@@ -6,7 +6,7 @@
 //!
 //! | off | size | field    | evidence |
 //! |-----|------|----------|----------|
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                       //!
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                            //!
 //! Checksum is CRC-16/CCITT (poly `0x1021`, MSB-first, no reflection, no final xor,
 //! i.e. the XMODEM variant) over the payload only, seeded from `conn+0x27b0`.
 //! `0x93f5f8` proves the seed for that field is `crc16(id_word, init 0)` over the

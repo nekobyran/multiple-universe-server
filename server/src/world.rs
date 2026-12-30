@@ -574,16 +574,28 @@ pub fn arena_scene(match_type: u16) -> Option<SceneConfig> {
     arena_scene_with_collision_id(match_type, DEFAULT_ARENA_COLLISION_ID)
 }
 
-/// The fixed public room uses the native party scene, separate from login.
+pub(crate) const LOBBY_GATE: [f32; 4] = [-350.0, 0.0, 1250.0, 0.0];
+
+/// The fixed public room uses the playground offered by the native 3002
+/// party template, in an instance separate from login.
 pub fn lobby_party_scene() -> Option<SceneConfig> {
-    let mut scene = arena_scene(crate::lobby_rooms::SOCIAL_PARTY_MATCH_TYPE)?;
-    if scene.scene_id & 0xFF != u64::from(crate::lobby_rooms::SOCIAL_PARTY_SCENE) {
-        return None;
-    }
+    let mut scene = arena_scene_for_group(
+        crate::lobby_rooms::SOCIAL_PARTY_MATCH_TYPE,
+        crate::lobby_rooms::SOCIAL_PARTY_SCENE,
+        DEFAULT_ARENA_COLLISION_ID,
+    )?;
+    // The recovered entrance is at ground level on this playground. Seed the
+    // tank centre above that surface using the existing private-server resting
+    // clearance, rather than placing its centre inside the ground.
+    scene.position[1] += TANK_REST_CLEARANCE;
     let mut party_config = train_party_config(1);
-    // The public room is not an authored party. The original 3002 return
-    // button reads this key before skipping assessment for a null party id.
+    // The public room is not an authored party. The native introduction panel
+    // reads both strings, and the return button accepts a null party id.
     party_config["party_id"] = Value::Null;
+    party_config["party_desc"] = Value::from("联机大厅");
+    party_config["party_introduction"] = Value::from("");
+    // A private client-side statue, away from the central player spawn.
+    party_config["local_lobby_statue"] = serde_json::json!(LOBBY_GATE);
     scene.party_config = serde_json::to_vec(&party_config).expect("constant train party JSON");
     Some(scene)
 }

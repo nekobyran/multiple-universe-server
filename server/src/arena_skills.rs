@@ -59,6 +59,26 @@ pub struct PlacedHit {
 }
 
 impl PlacedItem {
+    /// The client consumes disassembly before deleting the summoned entity.
+    /// A replacement must not masquerade as a projectile kill.
+    pub(crate) fn removal_frames(&self) -> Vec<Vec<u8>> {
+        if !matches!(self.kind, PlacedKind::Projection { .. }) {
+            return vec![self.delete_frame()];
+        }
+        let mut disassemble = crate::fields::encode_u64(self.guid);
+        disassemble.extend([0, 0]); // empty block_hash and new_id arrays
+        disassemble.extend(crate::fields::encode_u64(0));
+        disassemble.push(1);
+        vec![frame(1023, disassemble), self.delete_frame()]
+    }
+
+    /// A projection is owned by a combatant. A report against its separate
+    /// GUID must not bypass that owner's team or creative damage policy.
+    pub(crate) fn accepts_report(&self, room: &crate::arena::ArenaRoom, attacker: u64) -> bool {
+        !matches!(self.kind, PlacedKind::Projection { .. })
+            || combat::hitscan::is_enemy(room, attacker, self.owner)
+    }
+
     pub fn is_transient(&self) -> bool {
         !matches!(self.kind, PlacedKind::BuildBlock { .. })
     }
@@ -95,6 +115,10 @@ pub struct PlacedSkills {
 }
 
 impl PlacedSkills {
+    pub(crate) fn projections_mut(&mut self) -> impl Iterator<Item = &mut PlacedItem> {
+        self.items.values_mut().filter(|item| matches!(item.kind, PlacedKind::Projection { .. }))
+    }
+
     pub fn insert(&mut self, item: PlacedItem) {
         self.items.insert(item.guid, item);
     }
@@ -551,9 +575,12 @@ pub fn projection_frames(
     catalog: &CombatCatalog,
     garage_mode: u32,
     skin_type: u32,
-) -> Result<Vec<Vec<u8>>, ()> {
+) -> Result<(Vec<Vec<u8>>, crate::trial_messages::BlueprintBlock), ()> {
     let static_plan = crate::world::recovered_tank_blueprint(tank_type).ok_or(())?;
     let plan = crate::arena::instantiate_blueprint(&static_plan);
+    // All recovered projection tank types (109..120) have a single gun.
+    // Use its runtime GUID from Game1000 for every later action.
+    let [gun] = plan.plan.as_slice() else { return Err(()) };
     let mass = catalog
         .total_mass(garage_mode, &plan)
         .unwrap_or(crate::arena_messages::ARENA_TANK_MASS);
@@ -580,7 +607,14 @@ pub fn projection_frames(
         garage_mode,
     )
     .map_err(|_| ())?;
-    Ok(vec![robot, update])
+    // All seven captured projection spawns report capacity 50, level 1
+    // and editor closed. The recipient-specific relation follows Game540.
+    let mut capacity = crate::fields::encode_u64(guid);
+    capacity.extend(crate::fields::encode_u32(50));
+    capacity.push(1);
+    let mut editor = crate::fields::encode_u64(guid);
+    editor.push(0);
+    Ok((vec![robot, update, frame(1001, capacity), frame(1002, editor)], gun.clone()))
 }
 
 pub fn team_of(room: &crate::arena::ArenaRoom, guid: u64) -> u32 {

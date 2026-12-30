@@ -19,7 +19,9 @@ use super::{
     IdentityCore, IdentityError, identity_gravity_gun, identity_guide_3604010, identity_magnet,
     unix_millis,
 };
-use crate::arena::combat::{ActionRecord, CombatCatalog, EquipmentControl};
+use crate::arena::combat::{
+    ActionRecord, CombatCatalog, EquipmentControl, grid_position_key, skill_emitter::SkillEmitter,
+};
 use crate::arena::{ArenaRoom, HitOutcome, MemberId, Participation};
 use crate::arena_airdefence::{
     self as air, AirDefenceContactKind, AirDefenceEnd, AirDefenceError, AirDefenceFlight,
@@ -43,7 +45,7 @@ pub(crate) enum AirDefenceAdmissionError {
 }
 
 struct AirDefenceProjectile {
-    owner: MemberId,
+    owner: Option<MemberId>,
     attacker: u64,
     attacker_pos: Vec3,
     flight: AirDefenceFlight,
@@ -186,7 +188,7 @@ impl RoomAirDefence {
         )
         .map_err(AirDefenceAdmissionError::Domain)?;
         self.projectiles.push(AirDefenceProjectile {
-            owner: ticket,
+            owner: Some(ticket),
             attacker: owner,
             attacker_pos: member.snapshot.pos,
             flight,
@@ -195,10 +197,81 @@ impl RoomAirDefence {
         Ok(true)
     }
 
+    pub(crate) fn launch_bot(
+        &mut self,
+        room: &mut ArenaRoom,
+        emitter: SkillEmitter,
+        fallback: &crate::arena_geometry::ArenaGeometry,
+        placements: Option<&crate::arena_skills::PlacedSkills>,
+        now: Instant,
+    ) -> Result<(), AirDefenceAdmissionError> {
+        let actor = room
+            .bots
+            .actor(emitter.owner)
+            .filter(|actor| actor.is_alive())
+            .ok_or(AirDefenceAdmissionError::InvalidOwner)?;
+        let block = actor
+            .blueprint()
+            .plan
+            .iter()
+            .find(|block| block.id == emitter.block && block.block_type == air::WEAPON_TYPE)
+            .ok_or(AirDefenceAdmissionError::WrongWeapon)?;
+        if emitter.weapon_type != air::WEAPON_TYPE {
+            return Err(AirDefenceAdmissionError::WrongWeapon);
+        }
+        let grid = <[i16; 3]>::try_from(block.position.as_slice())
+            .map(grid_position_key)
+            .map_err(|_| AirDefenceAdmissionError::WrongWeapon)?;
+        let attacker_pos = actor.snapshot().pos;
+        if !room
+            .bots
+            .health(emitter.owner)
+            .and_then(|health| health.get(&grid))
+            .is_some_and(|health| health.block_guid == block.id && health.hp > 0)
+        {
+            return Err(AirDefenceAdmissionError::WrongWeapon);
+        }
+        let geometry = room.geometry.as_deref().unwrap_or(fallback);
+        let mesh = room
+            .munitions
+            .ensure_mesh(geometry)
+            .ok_or(AirDefenceAdmissionError::Domain(
+                AirDefenceError::SceneUnavailable,
+            ))?;
+        let scene = identity_guide_3604010::RoomScene::new(
+            room,
+            mesh,
+            Arc::new(crate::arena::volley::munition_tanks(room)),
+            placements,
+            emitter.owner,
+        );
+        let origin = MunitionOrigin {
+            owner: emitter.owner,
+            team: u32::from(room.combat_teams.get(&emitter.owner).copied().unwrap_or(0)),
+            weapon: u64::from(air::WEAPON_TYPE),
+            block: emitter.block,
+        };
+        let flight = AirDefenceFlight::new_admitted(
+            origin,
+            emitter.pose.pos,
+            emitter.direction,
+            &scene,
+        )
+        .map_err(AirDefenceAdmissionError::Domain)?;
+        self.projectiles.push(AirDefenceProjectile {
+            owner: None,
+            attacker: emitter.owner,
+            attacker_pos,
+            flight,
+            last_tick: now,
+        });
+        Ok(())
+    }
+
     /// Called when a room member leaves or their game session is retired.
     pub(crate) fn remove_owner(&mut self, owner: MemberId) {
         self.locks.retain(|(ticket, _), _| *ticket != owner);
-        self.projectiles.retain(|shot| shot.owner != owner);
+        self.projectiles.retain(|shot| shot.owner != Some(owner));
     }
 
     pub(crate) fn clear(&mut self) {
@@ -230,6 +303,57 @@ pub(super) fn accept_room_report(
     if let Err(error) = result {
         eprintln!("air defence report not tracked: {error:?}");
     }
+}
+
+fn settle_hull<F>(
+    room: &mut ArenaRoom,
+    catalog: &CombatCatalog,
+    shot: &AirDefenceProjectile,
+    target: SweepTarget,
+    now: Instant,
+    online: &F,
+) -> Option<HitOutcome>
+where
+    F: Fn(MemberId) -> bool,
+{
+    let hash = u32::try_from(target.block).ok()?;
+    let member = room
+        .members
+        .iter()
+        .find(|(_, member)| member.player.id.get() as u64 == target.player)
+        .map(|(&ticket, _)| ticket);
+    let robot = member.is_none();
+    if member.is_some_and(|ticket| {
+        !online(ticket)
+            || room.members[&ticket]
+                .protected_until
+                .is_some_and(|until| now < until)
+    }) || (robot && room.bots.is_protected(target.player))
+        || !crate::arena::combat::bomb_plane_flight::hostile(
+            room,
+            shot.attacker,
+            target.player,
+            robot,
+            now,
+        )
+        || identity_guide_3604010::shield_kind(room, target) != GuideContactKind::WorldOrHull
+    {
+        return None;
+    }
+    // 2023-08-17 player table row 11 (铁幕 3704020): 75 module / 75 core /
+    // 10 shield / 105 building. Core routing reads `damage_vs_core` from the
+    // same row; the shield contact keeps its `attr_subshield_3704020` value.
+    let damage = catalog.weapon_damage(air::WEAPON_TYPE)?.damage_vs_module;
+    let break_core = !room
+        .infinite
+        .as_ref()
+        .is_some_and(|rules| rules.phase() == ArenaPhase::Running);
+    let outcome = room.resolve_physical_hit(
+        member, crate::arena::combat::hitscan::HitTarget { target: target.player, block_hash: hash },
+        damage, b"damage_3704020", shot.attacker, shot.attacker_pos, break_core, catalog,
+    )?;
+    room.reveal_after_damage(target.player);
+    Some(outcome)
 }
 
 fn settle_shield<F>(
@@ -317,7 +441,15 @@ where
         Some(AirDefenceEnd::Contact {
             target: Some(target),
             ..
-        }) => settle_shield(room, catalog, shot, target, now, online),
+        }) => match identity_guide_3604010::shield_kind(room, target) {
+            GuideContactKind::OrdinaryShield => {
+                settle_shield(room, catalog, shot, target, now, online)
+            }
+            GuideContactKind::WorldOrHull => {
+                settle_hull(room, catalog, shot, target, now, online)
+            }
+            GuideContactKind::UltimateShield => None,
+        },
         _ => None,
     };
     (tick.finished, hit)
@@ -365,14 +497,24 @@ impl IdentityCore {
             };
             let mut hits = Vec::new();
             for mut shot in std::mem::take(&mut room.airdefence.projectiles) {
-                let owner_live = online(shot.owner)
-                    && room.members.get(&shot.owner).is_some_and(|member| {
-                        member.player.id.get() as u64 == shot.attacker
-                            && member.entered
-                            && !member.dismantled
-                            && member.participation == Participation::Combat
-                    })
-                    && crate::arena::combat::bomb_plane_flight::alive(room, shot.attacker);
+                let owner_live = match shot.owner {
+                    Some(ticket) => {
+                        online(ticket)
+                            && room.members.get(&ticket).is_some_and(|member| {
+                                member.player.id.get() as u64 == shot.attacker
+                                    && member.entered
+                                    && !member.dismantled
+                                    && member.participation == Participation::Combat
+                            })
+                            && crate::arena::combat::bomb_plane_flight::alive(room, shot.attacker)
+                    }
+                    None => {
+                        room.bots
+                            .actor(shot.attacker)
+                            .is_some_and(|actor| actor.is_alive())
+                            && crate::arena::combat::bomb_plane_flight::alive(room, shot.attacker)
+                    }
+                };
                 if !owner_live {
                     shot.flight.cancel();
                     continue;

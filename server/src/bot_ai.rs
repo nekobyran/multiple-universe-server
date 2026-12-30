@@ -221,9 +221,9 @@ impl From<EnemyView> for EnemyTrack {
     }
 }
 
-/// Recovered projectile data used only for aim prediction. 4100/4101/4102
-/// carry `muzzle_velocity: 150.0` in
-/// `ReferenceData/stage-entry-20261030/combat-runtime-catalog-20261031.json`.
+/// Scene-unit projectile data used only for aim prediction. The 4100 family's
+/// action force 150 and mortar force 123 are multiplied by the native tenfold
+/// distance scale before they become projectile speed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProjectileSpec {
     pub speed: f32,

@@ -53,6 +53,9 @@ const CROP_HALF_Z: f32 = 220.0;
 const CROP_Y_BELOW: f32 = 60.0;
 const CROP_Y_ABOVE: f32 = 140.0;
 const CELL_SIZE: f32 = 5.0;
+/// Only a floor face can seed a navigation layer; a downward-facing ceiling
+/// mesh must not create a second, unreachable node band above the real one.
+const WALKABLE_NORMAL_Y: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureGoal {
@@ -182,7 +185,9 @@ impl CaptureNavigation {
                 let mut cursor = layout.probe_y;
                 let mut layers = 0;
                 while layers < MAX_LAYERS {
-                    let Some(surface) = geometry.ground_under([x, cursor, z]) else {
+                    let Some(surface) =
+                        geometry.upward_surface_under([x, cursor, z], WALKABLE_NORMAL_Y)
+                    else {
                         break;
                     };
                     if surface < layout.y_min {

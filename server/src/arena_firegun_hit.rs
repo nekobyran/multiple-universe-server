@@ -18,7 +18,7 @@ use parry3d_f64::math::{Pose, Rotation, Vector};
 use parry3d_f64::query::{ShapeCastOptions, ShapeCastStatus, cast_shapes};
 use parry3d_f64::shape::{Ball, Cuboid, Shape};
 
-use super::{CombatCatalog, CombatHit, EquipmentControl, grid_position_key, hitscan};
+use super::{CombatCatalog, CombatHit, EquipmentControl, firegun, grid_position_key, hitscan};
 use crate::arena::volley::{BLOCK_SIZE, block_world_position};
 use crate::arena::{ArenaRoom, MemberId, Participation};
 use crate::arena_geometry::ArenaGeometry;
@@ -89,11 +89,13 @@ impl Target {
 
 struct Contact {
     distance: f32,
+    block_guid: u64,
     target: Target,
 }
 
 struct Emitter {
     owner: u64,
+    skin: u32,
     origin: [f32; 3],
     direction: [f32; 3],
     weapon_type: u32,
@@ -177,14 +179,15 @@ fn emitter(
             EquipmentControl::Player,
         )
         .ok_or_else(invalid)?;
-    if !matches!(weapon.weapon_type_id, 3304010 | 3304011)
+    if !firegun::manages(block.block_type, weapon.weapon_type_id)
         || weapon.config.component() != Some("skill_firegun")
     {
         return Err(FiregunIssue::InvalidEmitter);
     }
     // The 3304011 garage override has a distinct shield row (132), but no
-    // recovered HP/building row. Reusing the installed 3304010 block's base
-    // 15/20/300 profile for that override is an explicit private rule.
+    // recovered HP/building row; the venture 5014011 skill has no recovered
+    // HP profile either. Reusing the installed 3304010 block's base 15/20/300
+    // profile for uncovered firegun rows is the existing private rule.
     let damage = catalog
         .weapon_damage(weapon.weapon_type_id)
         .or_else(|| catalog.weapon_damage(BASE_WEAPON))
@@ -212,8 +215,92 @@ fn emitter(
     let _ = pose;
     Ok(Emitter {
         owner,
+        skin: crate::arena_skills::block_skin_type(&member.plan, block_guid),
         origin,
         direction: raw.map(|axis| (f64::from(axis) / length) as f32),
+        weapon_type: weapon.weapon_type_id,
+        damage,
+    })
+}
+
+fn bot_emitter(
+    room: &ArenaRoom,
+    catalog: &CombatCatalog,
+    owner: u64,
+    block_guid: u64,
+    aim_point: [f32; 3],
+    now: Instant,
+) -> Result<Emitter, FiregunIssue> {
+    let invalid = || FiregunIssue::InvalidEmitter;
+    let actor = room.bots.actor(owner).ok_or_else(invalid)?;
+    if !actor.is_alive()
+        || room.infinite.as_ref().is_some_and(|rules| {
+            rules.phase() == ArenaPhase::Ended
+                || rules.competitor(owner).is_some_and(|entry| !entry.alive)
+        })
+        || room.has_spec_perm_at(owner, crate::combat_status::COMBAT_SPEC_INVISIBLE, now)
+        || room.emp_silence.is_silenced(owner, block_guid, now)
+    {
+        return Err(FiregunIssue::InvalidEmitter);
+    }
+    let block = actor
+        .blueprint()
+        .plan
+        .iter()
+        .find(|block| {
+            block.id == block_guid && matches!(block.block_type, 3304010 | 5014010)
+        })
+        .ok_or_else(invalid)?;
+    let grid = <[i16; 3]>::try_from(block.position.as_slice()).map_err(|_| invalid())?;
+    let hash = grid_position_key(grid);
+    if !room.bots.health(owner).is_some_and(|health| {
+        health.get(&hash).is_some_and(|health| {
+            health.block_guid == block_guid
+                && health.block_type == block.block_type
+                && health.hp > 0
+        })
+    }) {
+        return Err(FiregunIssue::InvalidEmitter);
+    }
+    let weapon = catalog
+        .weapon(
+            crate::blueprints::garage_mode(actor.blueprint().id),
+            block,
+            EquipmentControl::AutonomousRobot,
+        )
+        .ok_or_else(invalid)?;
+    if !firegun::manages(block.block_type, weapon.weapon_type_id)
+        || weapon.config.component() != Some("skill_firegun")
+    {
+        return Err(FiregunIssue::InvalidEmitter);
+    }
+    let damage = catalog
+        .weapon_damage(weapon.weapon_type_id)
+        .or_else(|| catalog.weapon_damage(BASE_WEAPON))
+        .ok_or(FiregunIssue::MissingDamage)?;
+    let snapshot = actor.snapshot();
+    let origin = block_world_position(snapshot, hash);
+    if !aim_point
+        .iter()
+        .chain(origin.iter())
+        .all(|axis| axis.is_finite())
+    {
+        return Err(FiregunIssue::InvalidEmitter);
+    }
+    let delta = [
+        aim_point[0] - origin[0],
+        aim_point[1] - origin[1],
+        aim_point[2] - origin[2],
+    ];
+    let length = delta.iter().map(|axis| axis * axis).sum::<f32>().sqrt();
+    if !length.is_finite() || length <= f32::EPSILON {
+        return Err(FiregunIssue::InvalidEmitter);
+    }
+    Ok(Emitter {
+        owner,
+        skin: crate::arena_skills::block_skin_type(actor.blueprint(), block_guid),
+        origin,
+        direction: delta.map(|axis| axis / length),
         weapon_type: weapon.weapon_type_id,
         damage,
     })
@@ -222,13 +309,6 @@ fn emitter(
 fn hostile(room: &ArenaRoom, owner: u64, target: u64, robot: bool, now: Instant) -> bool {
     if !hitscan::targetable_enemy(room, owner, target)
         || room.has_spec_perm_at(target, crate::combat_status::COMBAT_SPEC_IMMUTE, now)
-    {
-        return false;
-    }
-    if room.is_creative()
-        && !room
-            .creative_duels
-            .contains(&(owner.min(target), owner.max(target)))
     {
         return false;
     }
@@ -360,6 +440,8 @@ pub(crate) fn stage_contact(
 }
 
 fn tank_contacts(
+    room: &ArenaRoom,
+    guid: u64,
     contacts: &mut Vec<Contact>,
     emitter: &Emitter,
     snapshot: ClientSnapshot,
@@ -375,11 +457,13 @@ fn tank_contacts(
         let Some(pose) = pose_at(snapshot, hash) else {
             continue;
         };
-        let shield = super::is_shield_block(block.block_type)
-            || super::is_ult_shield_block(block.block_type);
+        let shield = (super::is_shield_block(block.block_type)
+            || super::is_ult_shield_block(block.block_type))
+            && !room.generator_exposed(guid, hash, block.block_type);
         if let Some(distance) = contact_distance(emitter.origin, emitter.direction, &pose, &cube)? {
             contacts.push(Contact {
                 distance,
+                block_guid: block.block_guid,
                 target: make_target(hash, shield),
             });
         }
@@ -387,16 +471,14 @@ fn tank_contacts(
     Ok(())
 }
 
-fn execute_inner(
+fn execute_with_emitter(
     room: &mut ArenaRoom,
     catalog: &CombatCatalog,
     geometry: &ArenaGeometry,
     placements: Option<&PlacedSkills>,
-    ticket: MemberId,
-    block_guid: u64,
+    emitter: Emitter,
     now: Instant,
 ) -> Result<FiregunPulse, FiregunIssue> {
-    let emitter = emitter(room, catalog, ticket, block_guid, now)?;
     let scene_limit = geometry
         .sphere_cast_distance(emitter.origin, emitter.direction, RANGE, RADIUS)
         .ok_or(FiregunIssue::UnknownScene)?;
@@ -412,7 +494,7 @@ fn execute_inner(
             continue;
         }
         tank_contacts(
-            &mut contacts,
+            room, guid, &mut contacts,
             &emitter,
             member.snapshot,
             &member.health,
@@ -435,7 +517,7 @@ fn execute_inner(
             continue;
         }
         tank_contacts(
-            &mut contacts,
+            room, guid, &mut contacts,
             &emitter,
             actor.snapshot(),
             health,
@@ -489,6 +571,7 @@ fn execute_inner(
         if let Some(distance) = contact_distance(emitter.origin, emitter.direction, &pose, shape)? {
             contacts.push(Contact {
                 distance,
+                block_guid: guid,
                 target: Target::Building {
                     guid,
                     owner,
@@ -547,6 +630,7 @@ fn execute_inner(
         .infinite
         .as_ref()
         .is_some_and(|rules| rules.phase() == ArenaPhase::Running);
+    let mut burning_tanks = std::collections::BTreeSet::new();
     for contact in contacts {
         if contact.distance > near_limit
             || building_limit.is_some_and(|limit| contact.distance >= limit)
@@ -559,37 +643,22 @@ fn execute_inner(
         } else {
             format!("damage_{BASE_WEAPON}")
         };
-        let (target, outcome) = match contact.target {
-            Target::Member {
-                ticket, guid, hash, ..
-            } => (
-                guid,
-                room.resolve_member_hit(
-                    ticket,
-                    hash,
-                    emitter.damage.damage_vs_module,
-                    action.as_bytes(),
-                    emitter.owner,
-                    emitter.origin,
-                    break_core,
-                    catalog,
-                ),
-            ),
-            Target::Bot { guid, hash, .. } => (
-                guid,
-                room.resolve_bot_hit_from(
-                    emitter.owner,
-                    guid,
-                    hash,
-                    emitter.damage.damage_vs_module,
-                    action.as_bytes(),
-                    break_core,
-                    catalog,
-                ),
-            ),
+        let (ticket, target, block_hash) = match contact.target {
+            Target::Member { ticket, guid, hash, .. } => (Some(ticket), guid, hash),
+            Target::Bot { guid, hash, .. } => (None, guid, hash),
             Target::Building { .. } => break,
         };
-        if let Some(outcome) = outcome {
+        let outcome = room.resolve_physical_hit(
+            ticket, hitscan::HitTarget { target, block_hash }, emitter.damage.damage_vs_module,
+            action.as_bytes(), emitter.owner, emitter.origin, break_core, catalog,
+        );
+        if let Some(mut outcome) = outcome {
+            if outcome.shield.is_none() && outcome.after_hp < outcome.before_hp {
+                let frames = room.fireguns.burn(
+                    target, contact.block_guid, emitter.skin, burning_tanks.insert(target), now,
+                );
+                outcome.broadcast.splice(0..0, frames);
+            }
             room.reveal_after_damage_at(target, now);
             pulse.hits.push(CombatHit {
                 outcome,
@@ -599,6 +668,19 @@ fn execute_inner(
         }
     }
     Ok(pulse)
+}
+
+fn execute_inner(
+    room: &mut ArenaRoom,
+    catalog: &CombatCatalog,
+    geometry: &ArenaGeometry,
+    placements: Option<&PlacedSkills>,
+    ticket: MemberId,
+    block_guid: u64,
+    now: Instant,
+) -> Result<FiregunPulse, FiregunIssue> {
+    let emitter = emitter(room, catalog, ticket, block_guid, now)?;
+    execute_with_emitter(room, catalog, geometry, placements, emitter, now)
 }
 
 /// Resolve one admitted pulse. The caller gates cadence and replay before use.
@@ -617,6 +699,27 @@ pub(crate) fn execute(
             ..FiregunPulse::default()
         },
     )
+}
+
+/// Resolve one accepted robot shot with the same swept sphere, range, damage
+/// columns and obstruction rules as a player pulse. The caller owns the robot
+/// firing cadence and replay decision.
+pub(crate) fn execute_bot(
+    room: &mut ArenaRoom,
+    catalog: &CombatCatalog,
+    geometry: &ArenaGeometry,
+    placements: Option<&PlacedSkills>,
+    owner: u64,
+    block_guid: u64,
+    aim_point: [f32; 3],
+    now: Instant,
+) -> FiregunPulse {
+    let result = bot_emitter(room, catalog, owner, block_guid, aim_point, now)
+        .and_then(|emitter| execute_with_emitter(room, catalog, geometry, placements, emitter, now));
+    result.unwrap_or_else(|issue| FiregunPulse {
+        issue: Some(issue),
+        ..FiregunPulse::default()
+    })
 }
 
 

@@ -8,8 +8,12 @@ use std::time::{Duration, Instant};
 
 #[path = "arena_combat.rs"]
 pub mod combat;
+#[path = "arena_shield_state.rs"]
+mod shield_state;
 #[path = "arena_attachment.rs"]
 pub(crate) mod attachment;
+#[path = "arena_rotary.rs"]
+pub(crate) mod rotary;
 #[path = "party_build.rs"]
 pub mod party_build;
 #[path = "arena_volley.rs"]
@@ -49,7 +53,13 @@ fn party_scene(match_type: u16, scene_type: u16, collision_id: u32) -> Option<wo
         .get("sceneDefault")?
         .get("scene")?
         .get(scene_type.to_string())?;
-    let position = scene.get("entrance_pos")?;
+    // info_circuit_scene_cfg[250].init_related_pos[0] is relative to
+    // the starting tile at the origin, not inside the tile itself.
+    let position = if (match_type, scene_type) == (2001, 250) {
+        serde_json::json!([100.0, 50.0, -150.0])
+    } else {
+        scene.get("entrance_pos")?.clone()
+    };
     let direction = scene.get("entrance_rot")?.as_f64()?;
     let rotation = [0.0, (direction * 0.5).sin(), 0.0, (direction * 0.5).cos()];
     world::SceneConfig::from_json(&serde_json::json!({
@@ -204,6 +214,9 @@ pub struct ReviveBuff {
 pub struct ArenaRoom {
     pub world: World,
     pub(crate) creative_duels: BTreeSet<(u64, u64)>,
+    /// Room-wide switch for damage between distinct real players.
+    pvp_enabled: bool,
+    creative_duel_only: bool,
     pub(crate) physics_epoch: Instant,
     pub match_type: u16,
     /// Private 1201 guard until a real round phase is available.
@@ -218,6 +231,7 @@ pub struct ArenaRoom {
     /// infinite-arena ruleset has ended and a fresh round is created.
     pub lobby_room_id: Option<u64>,
     pub members: BTreeMap<MemberId, ArenaMember>,
+    pub(crate) rotary: BTreeMap<MemberId, crate::identity::identity_rotary::RotaryVehicle>,
     /// This scene's own exported triangles, when the archive supplied them.
     /// `None` keeps the embedded infinite-arena fixture as the fallback.
     pub geometry: Option<std::sync::Arc<crate::arena_geometry::ArenaGeometry>>,
@@ -260,6 +274,7 @@ pub struct ArenaRoom {
     pub(crate) shock_projectiles: Vec<combat::shock::ShockProjectile>,
     pub(crate) minelayers: combat::mines::RoomMinelayers,
     pub(crate) emp_projectiles: Vec<combat::emp_trap::EmpProjectile>,
+    pub(crate) energy_areas: Vec<combat::emp_trap::area::EnergyArea>,
     pub(crate) guide_projectiles: Vec<crate::identity::identity_guide_3604010::GuideProjectile>,
     pub(crate) cluster_projectiles: Vec<crate::identity::identity_cluster_tracker::ClusterProjectile>,
     pub(crate) cluster_showroom_energy: crate::identity::identity_cluster_tracker::RoomShowroomEnergy,
@@ -338,6 +353,23 @@ fn walking_leg_lift(plan: &BlueprintData) -> Option<f32> {
     Some((5.0 - f32::from(*y1)) * 10.0)
 }
 
+// At the showroom entrance the core starts at floor level. Keep the
+// lowest upright venture leg cell above it so suspension rays start in air.
+fn venture_leg_lift(plan: &BlueprintData) -> Option<f32> {
+    plan.plan.iter().filter_map(|block| {
+        let depth = match (block.block_type, block.rotation) {
+            (5003201, 0) => 9.0,
+            (5013010, 0) => 2.0,
+            // Same 3090 wheel and mount as 5303090. Its measured resting
+            // height is 96.4 at this Y77 entrance with the anchor at Y0.
+            // Full suspension extension leaves the client asleep in air.
+            (5203090, 0 | 2) => 1.94,
+            _ => return None,
+        };
+        Some((depth - f32::from(*block.position.get(1)?)) * 10.0)
+    }).filter(|lift| *lift > 0.0).reduce(f32::max)
+}
+
 /// A garage download can strip the scene IDs. Restore them only for blocks
 /// still occupying the same grid position with the same orientation.
 pub(crate) fn match_refit_blocks(current: &BlueprintData, next: &mut BlueprintData) {
@@ -364,6 +396,35 @@ pub(crate) fn match_refit_blocks(current: &BlueprintData, next: &mut BlueprintDa
 }
 
 impl ArenaRoom {
+    /// The same grounded chassis settled at Y84.87 on four short legs and
+    /// Y137.34 on two tall legs. Transfer the difference at the current
+    /// location, never the absolute height of the training entrance.
+    pub(crate) fn refit_support_rise(&self, ticket: MemberId, next: &BlueprintData) -> Option<f32> {
+        if self.match_type() != 400 || self.map_scene_id() != 203 {
+            return None;
+        }
+        let member = self.members.get(&ticket)?;
+        if member.snapshot.grounded == 0 || member.dismantled {
+            return None;
+        }
+        walking_leg_lift(next)?;
+        let anchors = [
+            ([-2, 1, -1], 2),
+            ([1, 1, 3], 0),
+            ([-2, 1, 2], 2),
+            ([1, 1, 0], 0),
+        ];
+        let blocks = &member.plan.plan;
+        if blocks.len() != 37 || !anchors.iter().all(|(pos, rotation)| {
+            blocks.iter().any(|b| {
+                b.block_type == 3091 && b.position == *pos && b.rotation == *rotation
+            })
+        }) {
+            return None;
+        }
+        Some(137.34 - 84.87)
+    }
+
     /// Opens the native `revive_buff` window of one tank (human or robot).
     /// Match rows 700-704 name `revive_buff: 1010`; the server keeps the
     /// window length explicit because the original buff duration is built by
@@ -401,7 +462,10 @@ impl ArenaRoom {
     pub fn pending_blast_core_targets(&self) -> Vec<u64> {
         self.pending_blast
             .iter()
-            .filter(|outcome| outcome.broken && combat::is_core(outcome.block_type))
+            .filter(|outcome| {
+                outcome.core_broken
+                    || (outcome.broken && combat::is_core(outcome.block_type))
+            })
             .map(|outcome| outcome.target)
             .collect()
     }
@@ -417,6 +481,21 @@ impl ArenaRoom {
         self.members.values().filter(|member| member.entered && !member.dismantled
             && member.participation == Participation::Combat).count() == 2
             && self.pk_1201_round.as_ref().is_some_and(|round| round.damage_allowed())
+    }
+
+    /// Weapon targeting and status effects share the hull and shield policy.
+    /// Non-player targets such as training dummies keep their own rules.
+    pub(crate) fn hostile_action_allowed(&self, attacker: u64, target: u64) -> bool {
+        self.player_damage_allowed(attacker, target)
+            || !self.members.values().any(|m| m.player.id.get() as u64 == target)
+    }
+
+    fn player_damage_allowed(&self, attacker: u64, target: u64) -> bool {
+        if attacker == 0 || attacker == target || self.bots.actor(attacker).is_some() {
+            return true;
+        }
+        self.pvp_enabled && (!self.creative_duel_only || !self.is_creative()
+            || self.creative_duels.contains(&(attacker.min(target), attacker.max(target))))
     }
 
     pub fn scene_id(&self) -> u64 {
@@ -644,6 +723,7 @@ impl ArenaRoom {
 
     pub(crate) fn clear_repair_block(&mut self, guid: u64) {
         self.repair_blocks.0.remove(&guid);
+        self.fireguns.clear_burns(guid);
     }
 
     pub fn due_repairs(&mut self, now: f64) -> Vec<u64> {
@@ -687,11 +767,16 @@ impl ArenaRoom {
             .and_then(|session| session.remove_coord(coord))
     }
     pub fn settle_entry_spawn(&mut self) {
+        // The race start is a circuit object, not part of the static mesh.
+        // The distant scenery under its platform is below the kill plane.
+        if self.match_type() == 2001 && self.map_scene_id() == 250 {
+            return;
+        }
         let entrance = self.world.initial_snapshot().pos;
         let surface = self
             .geometry
             .as_ref()
-            .and_then(|geometry| geometry.ground_under(entrance));
+            .and_then(|geometry| geometry.upward_surface_under(entrance, 0.5));
         self.world.settle_spawn_on(surface);
     }
 
@@ -714,7 +799,22 @@ impl ArenaRoom {
         mut player_pose: Option<([f32; 3], [f32; 4])>,
     ) -> Result<Vec<Vec<u8>>, crate::world::WorldError> {
         let calibrated_scene = self.match_type() == 400 && self.map_scene_id() == 203;
+        let showroom = self.match_type() == 402 && self.map_scene_id() == 217;
+        let separated = self.creative_entry(member);
+        let creative = self.is_creative();
         let waiting_member = self.members.get_mut(&member).expect("room member");
+        if let Some(mut pose) = separated {
+            if let Some((raised, rotation)) = player_pose {
+                pose.pos[1] = pose.pos[1].max(raised[1]);
+                pose.rotation = rotation;
+            }
+            waiting_member.snapshot = pose;
+            waiting_member.travel = Default::default();
+            waiting_member.last_relayed_physics_frame = None;
+            player_pose = Some((pose.pos, pose.rotation));
+        } else if creative && waiting_member.entered && player_pose.is_none() {
+            player_pose = Some((waiting_member.snapshot.pos, waiting_member.snapshot.rotation));
+        }
         if !waiting_member.entered && player_pose.is_none() {
             // The world may have corrected the shared entrance against scene
             // geometry after this member was reserved. Use that same pose
@@ -739,6 +839,12 @@ impl ArenaRoom {
                 })
             {
                 waiting_member.snapshot.pos[1] += 3.0;
+                player_pose = Some((waiting_member.snapshot.pos, waiting_member.snapshot.rotation));
+            } else if showroom
+                && waiting_member.snapshot.pos == [-1582.0, 77.0, -479.0]
+                && let Some(lift) = venture_leg_lift(&waiting_member.plan)
+            {
+                waiting_member.snapshot.pos[1] += lift;
                 player_pose = Some((waiting_member.snapshot.pos, waiting_member.snapshot.rotation));
             } else if calibrated_scene
                 && waiting_member.snapshot.pos == [-1582.0, 77.0, -479.0]
@@ -790,10 +896,22 @@ impl ArenaRoom {
         outcomes.push(outcome);
         outcomes.extend(extra);
         let mut frames = Vec::new();
+        let mut skill_plans = BTreeMap::new();
         for outcome in outcomes {
             self.reveal_after_damage(outcome.target);
             frames.extend(outcome.frames());
-            if outcome.core_broken {
+            // One blast may remove several HUD buttons, including on a tank
+            // other than the direct victim. Publish only each final plan.
+            if let Some(body) = outcome.skill_plan {
+                skill_plans.insert(outcome.target, body);
+            }
+            // A destroyed core is either left at zero HP for the room's own
+            // infinite rules (`core_broken`) or removed immediately when the
+            // mode lets the caller settle the death (`broken`). Both paths
+            // end the tank's life and must arm the practice-target revival.
+            if outcome.core_broken
+                || (outcome.broken && combat::is_core(outcome.block_type))
+            {
                 let ticket = self
                     .members
                     .iter()
@@ -809,7 +927,7 @@ impl ArenaRoom {
                     member.barrels.clear();
                     member.beacon.clear();
                 } else {
-                    self.bots.mark_dead(outcome.target);
+                    frames.extend(self.bots.record_target_death(outcome.target, source));
                 }
                 // Capture/creative rooms own their deaths in ModeMatch and do
                 // not carry InfiniteArena rules. Only a room with an actual
@@ -821,6 +939,9 @@ impl ArenaRoom {
                 }
             }
         }
+        frames.extend(skill_plans.into_values().map(|body| {
+            crate::arena_infinite::ArenaFrame { to: None, body }
+        }));
         Ok(crate::arena_infinite::ArenaTick {
             frames,
             ..Default::default()
@@ -839,8 +960,63 @@ impl ArenaRoom {
         break_core: bool,
         catalog: &combat::CombatCatalog,
     ) -> Option<HitOutcome> {
+        self.resolve_member_hit_impact(
+            ticket,
+            block_hash,
+            damage,
+            action_type,
+            attacker,
+            attacker_pos,
+            None,
+            break_core,
+            catalog,
+        )
+    }
+
+    /// An engine-simulated projectile hit carries its real contact point.
+    /// The 4100 splash envelope is centered there, not on the hit block's
+    /// center.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_member_hit_at(
+        &mut self,
+        ticket: MemberId,
+        block_hash: u32,
+        damage: u16,
+        action_type: &[u8],
+        attacker: u64,
+        attacker_pos: [f32; 3],
+        impact: [f32; 3],
+        break_core: bool,
+        catalog: &combat::CombatCatalog,
+    ) -> Option<HitOutcome> {
+        self.resolve_member_hit_impact(
+            ticket,
+            block_hash,
+            damage,
+            action_type,
+            attacker,
+            attacker_pos,
+            Some(impact),
+            break_core,
+            catalog,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_member_hit_impact(
+        &mut self,
+        ticket: MemberId,
+        block_hash: u32,
+        damage: u16,
+        action_type: &[u8],
+        attacker: u64,
+        attacker_pos: [f32; 3],
+        impact: Option<[f32; 3]>,
+        break_core: bool,
+        catalog: &combat::CombatCatalog,
+    ) -> Option<HitOutcome> {
         let target = self.members.get(&ticket)?.player.id.get() as u64;
-        let center = self.target_block_center(target, block_hash);
+        let center = impact.or_else(|| self.target_block_center(target, block_hash));
         let outcome = self.settle_member_hit(
             ticket,
             block_hash,
@@ -851,7 +1027,9 @@ impl ArenaRoom {
             break_core,
             catalog,
         )?;
-        if let (Some(blast), Some(center)) = (catalog.grenade_blast(action_type), center) {
+        if outcome.shield.is_none()
+            && let (Some(blast), Some(center)) = (catalog.grenade_blast(action_type), center)
+        {
             self.queue_grenade_splash(
                 attacker,
                 target,
@@ -967,14 +1145,11 @@ impl ArenaRoom {
         }
         let (guid, hit, block_type, broken_guid, removed_guids, detached_hashes, skill_plan_frame) = {
             let target = self.members.get(&ticket)?.player.id.get() as u64;
-            if self.has_spec_perm(target, crate::combat_status::COMBAT_SPEC_IMMUTE) {
+            if !self.player_damage_allowed(attacker, target) {
                 return None;
             }
-            if self.is_creative() && attacker != 0 && attacker != target {
-                let pair = (attacker.min(target), attacker.max(target));
-                if !self.creative_duels.contains(&pair) && self.bots.actor(attacker).is_none() {
-                    return None;
-                }
+            if self.has_spec_perm(target, crate::combat_status::COMBAT_SPEC_IMMUTE) {
+                return None;
             }
             let member = self.members.get_mut(&ticket)?;
             if !member.entered || member.participation != Participation::Combat {
@@ -1053,7 +1228,7 @@ impl ArenaRoom {
                 }
                 crate::combat_damage::DamageRoute::UnresolvedShieldDamage => return None,
             };
-            let hit = combat::apply_hit(&mut member.health, block_hash, damage)?;
+            let hit = combat::apply_routed_hull_hit(&mut member.health, block_hash, damage)?;
             let block = member.health.get(&hit.block_hash)?;
             let block_type = block.block_type;
             let block_guid = block.block_guid;
@@ -1083,7 +1258,6 @@ impl ArenaRoom {
                 };
                 for (hash, removed_guid) in removed {
                     member.health.remove(&hash);
-                    member.skills.remove(&removed_guid);
                     member.barrels.remove(&removed_guid);
                     self.aero_toggles.remove_block(guid, removed_guid);
                     self.piercing_rays.clear_block(ticket, removed_guid);
@@ -1139,6 +1313,11 @@ impl ArenaRoom {
         if !removed_guids.is_empty() {
             self.forces.retain(|_, force| !removed_guids.contains(&force.block_guid));
         }
+        let before_drop = if removed_guids.is_empty() {
+            Vec::new()
+        } else {
+            self.stop_detached_skills(ticket, &removed_guids)
+        };
         let member = self.members.get(&ticket)?;
         let mass = crate::arena_messages::plan_mass(catalog, &member.plan);
         let drop_geometry = detached_hashes.as_deref().map(|hashes| {
@@ -1167,6 +1346,7 @@ impl ArenaRoom {
             drop_fx,
             drop_geometry,
         );
+        outcome.before_drop = before_drop;
         // Game360 follows the same 301/1022/1021 break batch; `update_tank`
         // (1000) is untouched and both frames coexist. `room_hit_tick` owns the
         // delivery so tank-hit frame-order contracts stay unchanged.
@@ -1197,8 +1377,7 @@ impl ArenaRoom {
         )
     }
 
-    /// Keep the existing reported-hit routing while retaining the reporting
-    /// shooter's identity for the separately accounted HP outcomes.
+    /// Use the reporting shooter's team for every secondary target too.
     pub(crate) fn resolve_bot_reported_hit(
         &mut self,
         attacker: u64,
@@ -1209,15 +1388,9 @@ impl ArenaRoom {
         break_core: bool,
         catalog: &combat::CombatCatalog,
     ) -> Option<HitOutcome> {
-        let first_extra = self.pending_blast.len();
-        let mut outcome = self.resolve_bot_hit(
-            target, block_hash, damage, action_type, break_core, catalog,
-        )?;
-        outcome.damage_attacker = attacker;
-        for extra in &mut self.pending_blast[first_extra..] {
-            extra.damage_attacker = attacker;
-        }
-        Some(outcome)
+        self.resolve_bot_hit_from(
+            attacker, target, block_hash, damage, action_type, break_core, catalog,
+        )
     }
 
     pub fn resolve_bot_hit_from(
@@ -1230,7 +1403,56 @@ impl ArenaRoom {
         break_core: bool,
         catalog: &combat::CombatCatalog,
     ) -> Option<HitOutcome> {
-        let center = self.target_block_center(target, block_hash);
+        self.resolve_bot_hit_impact(
+            attacker,
+            target,
+            block_hash,
+            damage,
+            action_type,
+            None,
+            break_core,
+            catalog,
+        )
+    }
+
+    /// Bot-side counterpart of [`Self::resolve_member_hit_at`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_bot_hit_at(
+        &mut self,
+        attacker: u64,
+        target: u64,
+        block_hash: u32,
+        damage: u16,
+        action_type: &[u8],
+        impact: [f32; 3],
+        break_core: bool,
+        catalog: &combat::CombatCatalog,
+    ) -> Option<HitOutcome> {
+        self.resolve_bot_hit_impact(
+            attacker,
+            target,
+            block_hash,
+            damage,
+            action_type,
+            Some(impact),
+            break_core,
+            catalog,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_bot_hit_impact(
+        &mut self,
+        attacker: u64,
+        target: u64,
+        block_hash: u32,
+        damage: u16,
+        action_type: &[u8],
+        impact: Option<[f32; 3]>,
+        break_core: bool,
+        catalog: &combat::CombatCatalog,
+    ) -> Option<HitOutcome> {
+        let center = impact.or_else(|| self.target_block_center(target, block_hash));
         let outcome = self.settle_bot_hit(
             attacker,
             target,
@@ -1240,7 +1462,9 @@ impl ArenaRoom {
             break_core,
             catalog,
         )?;
-        if let (Some(blast), Some(center)) = (catalog.grenade_blast(action_type), center) {
+        if outcome.shield.is_none()
+            && let (Some(blast), Some(center)) = (catalog.grenade_blast(action_type), center)
+        {
             self.queue_grenade_splash(
                 attacker,
                 target,
@@ -1267,9 +1491,15 @@ impl ArenaRoom {
         catalog: &combat::CombatCatalog,
     ) -> Option<HitOutcome> {
         let (target, block_hash) = target;
-        let damage = self.shell_damage_for_block(shell, target, block_hash, catalog);
+        let block_type = self.block_type_of(target, block_hash)?;
+        if shell.area && shell.damage == 0 {
+            return None;
+        }
         let numbered = format!("damage_{}_0", shell.weapon_type);
-        let emitted = format!("emit_{}", shell.weapon_type);
+        let emitted = match shell.emitter_tier {
+            Some(volley::EmitterTier::Bow(tier)) => format!("emit_{}_{tier}", shell.weapon_type),
+            _ => format!("emit_{}", shell.weapon_type),
+        };
         let mut action = catalog
             .emitter_hit_action_id(&emitted, shell.weapon_type)
             .filter(|name| catalog.actions.contains_key(name))
@@ -1290,9 +1520,7 @@ impl ArenaRoom {
         // not name a shield attribute. When the target is an ordinary shield
         // and the hit name carries no shield column, route the exact
         // `attr_subshield_*` child of the firing emitter row.
-        if self
-            .block_type_of(target, block_hash)
-            .is_some_and(combat::is_shield_block)
+        if !shell.generator_hull && combat::is_shield_block(block_type)
             && catalog.shield_damage_for_action(action.as_bytes()).is_none()
             && let Some(shield_action) = catalog.shield_action_for_emitter(&emitted)
         {
@@ -1303,69 +1531,93 @@ impl ArenaRoom {
             .iter()
             .find(|(_, member)| member.player.id.get() as u64 == target)
             .map(|(ticket, _)| *ticket);
-        if shell.area {
-            match ticket {
-                Some(ticket) => self.settle_member_hit(
-                    ticket,
-                    block_hash,
-                    damage,
-                    action.as_bytes(),
-                    shell.intent.tank_guid,
-                    shell.position,
-                    break_core,
-                    catalog,
-                ),
-                None => self.settle_bot_hit(
-                    shell.intent.tank_guid,
-                    target,
-                    block_hash,
-                    damage,
-                    action.as_bytes(),
-                    break_core,
-                    catalog,
-                ),
-            }
-        } else {
-            match ticket {
-                Some(ticket) => self.resolve_member_hit(
-                    ticket,
-                    block_hash,
-                    damage,
-                    action.as_bytes(),
-                    shell.intent.tank_guid,
-                    shell.position,
-                    break_core,
-                    catalog,
-                ),
-                None => self.resolve_bot_hit_from(
-                    shell.intent.tank_guid,
-                    target,
-                    block_hash,
-                    damage,
-                    action.as_bytes(),
-                    break_core,
-                    catalog,
-                ),
-            }
+        if shell.area && shell.weapon_type == 3_204_010 {
+            action = match shell.emitter_tier {
+                Some(volley::EmitterTier::GlowNear) => "damage_3204010_2",
+                Some(volley::EmitterTier::GlowFar) => "damage_3204010_1",
+                _ => return None,
+            }.to_owned();
         }
-    }
-
-    /// The recovered weapon table splits damage into module/core/shield/
-    /// building columns. Tank blocks only currently resolve module and core:
-    /// a core block takes `damage_vs_core` even when the weapon's module and
-    /// core columns differ (recovered case: 3204020, 300 vs 450).
-    fn shell_damage_for_block(
-        &self,
-        shell: &volley::BotShellHit,
-        target: u64,
-        block_hash: u32,
-        catalog: &combat::CombatCatalog,
-    ) -> u16 {
-        match self.block_type_of(target, block_hash) {
-            Some(block_type) if combat::is_core(block_type) => catalog
-                .weapon_damage(shell.weapon_type)
-                .map_or(shell.damage, |damage| damage.damage_vs_core),
-            _ => shell.damage,
+        if shell.generator_hull {
+            return self.projectile_generator_hit(
+                ticket, combat::hitscan::HitTarget { target, block_hash },
+                shell, &action, break_core, catalog,
+            );
+        }
+        // Area hits arrive with `shell.damage` already scaled by the blast
+        // distance in `advance_munitions`. Re-running the full column lookup
+        // here would restore the unattenuated core or shield value, so build
+        // the final route from the attenuated amount instead.
+        if shell.area {
+            action = if shell.weapon_type == 4070 {
+                "damage_4070".to_owned()
+            } else {
+                catalog.grenade_radial_action(&action).to_owned()
+            };
+            use crate::combat_damage::DamageRoute;
+            let route = if combat::is_ult_shield_block(block_type) {
+                DamageRoute::UltimateShield
+            } else if combat::is_shield_block(block_type) {
+                crate::combat_shield::ordinary_shield_capacity(block_type)?;
+                DamageRoute::OrdinaryShield { shield_damage: shell.damage }
+            } else {
+                DamageRoute::Hull {
+                    damage: shell.damage,
+                    versus_core: combat::is_core(block_type),
+                }
+            };
+            return match ticket {
+                Some(ticket) => self.settle_member_hit_routed(
+                    ticket,
+                    block_hash,
+                    shell.damage,
+                    action.as_bytes(),
+                    shell.intent.tank_guid,
+                    shell.position,
+                    break_core,
+                    catalog,
+                    Some(route),
+                ),
+                None => self.settle_bot_hit_routed(
+                    shell.intent.tank_guid,
+                    target,
+                    block_hash,
+                    shell.damage,
+                    action.as_bytes(),
+                    break_core,
+                    catalog,
+                    Some(route),
+                ),
+            };
+        }
+        let damage = if combat::is_core(block_type) {
+            catalog.weapon_damage(shell.weapon_type)
+                .map_or(shell.damage, |damage| damage.damage_vs_core)
+        } else {
+            shell.damage
+        };
+        match ticket {
+            Some(ticket) => self.resolve_member_hit_at(
+                ticket,
+                block_hash,
+                damage,
+                action.as_bytes(),
+                shell.intent.tank_guid,
+                shell.position,
+                shell.position,
+                break_core,
+                catalog,
+            ),
+            None => self.resolve_bot_hit_at(
+                shell.intent.tank_guid,
+                target,
+                block_hash,
+                damage,
+                action.as_bytes(),
+                shell.position,
+                break_core,
+                catalog,
+            ),
         }
     }
 
@@ -1421,16 +1673,10 @@ impl ArenaRoom {
         if !self.pk_1201_damage_allowed() {
             return None;
         }
-        if self.bots.is_protected(target)
+        if !self.bots.actor(target)?.is_alive() || self.bots.is_protected(target)
             || self.has_spec_perm(target, crate::combat_status::COMBAT_SPEC_IMMUTE)
         {
             return None;
-        }
-        if self.is_creative() && attacker != 0 && attacker != target {
-            let pair = (attacker.min(target), attacker.max(target));
-            if !self.creative_duels.contains(&pair) && self.bots.actor(attacker).is_none() {
-                return None;
-            }
         }
         let block = self.bots.health(target)?.get(&block_hash)?.clone();
         let block_type = block.block_type;
@@ -1462,25 +1708,54 @@ impl ArenaRoom {
             crate::combat_damage::DamageRoute::UltimateShield
             | crate::combat_damage::DamageRoute::UnresolvedShieldDamage => return None,
         };
-        let (hit, block_type, broken_guid) = {
-            // The runtime owns the robot's revive window; a protected robot
-            // discards the hit before any HP is written.
-            let hit = self.bots.apply_block_hit(target, block_hash, damage)?;
+        let (hit, block_type, broken_guid, detached_hashes) = {
+            let hit = combat::apply_routed_hull_hit(self.bots.health_mut(target)?, block_hash, damage)?;
             let block = self.bots.health(target)?.get(&hit.block_hash)?.clone();
             let block_type = block.block_type;
             let block_guid = block.block_guid;
             let mut broken_guid = None;
+            let mut detached_hashes = None;
             if hit.is_destroyed() && (!combat::is_core(block_type) || break_core) {
-                self.bots.health_mut(target)?.remove(&hit.block_hash);
+                let removed = if combat::is_core(block_type) {
+                    vec![(hit.block_hash, block_guid)]
+                } else {
+                    let actor = self.bots.actor(target)?;
+                    let health = self.bots.health(target)?;
+                    match attachment::detached(actor.blueprint(), health, block_guid) {
+                        Ok(removed) => {
+                            // Match the member path: separately detached blocks
+                            // lead, followed by the directly hit block.
+                            let mut hashes = removed
+                                .iter()
+                                .skip(1)
+                                .map(|item| item.0)
+                                .collect::<Vec<_>>();
+                            hashes.push(hit.block_hash);
+                            detached_hashes = Some(hashes);
+                            removed
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "robot attachment graph unavailable after block hit: {error}"
+                            );
+                            vec![(hit.block_hash, block_guid)]
+                        }
+                    }
+                };
+                self.bots.remove_blocks(target, &removed, catalog);
                 broken_guid = Some(block_guid);
             }
-            (hit, block_type, broken_guid)
+            (hit, block_type, broken_guid, detached_hashes)
         };
-        if let Some(block_guid) = broken_guid {
-            self.bots.remove_block(target, block_guid, catalog);
-        }
         let plan = self.bots.actor(target)?.blueprint();
         let mass = crate::arena_messages::plan_mass(catalog, plan);
+        let drop_geometry = detached_hashes.as_deref().map(|hashes| {
+            let mode = crate::blueprints::garage_mode(plan.id);
+            (
+                hashes,
+                crate::arena_messages::plan_geometry(catalog, mode, plan, mass),
+            )
+        });
         let drop_fx = broken_guid
             .and_then(|block_guid| {
                 combat::CombatCatalog::damage_weapon_type(action_type).map(|weapon_type| {
@@ -1499,21 +1774,32 @@ impl ArenaRoom {
             break_core,
             None,
             drop_fx,
-            None,
+            drop_geometry,
         ))
     }
 
     pub(crate) fn target_block_center(&self, target: u64, block_hash: u32) -> Option<[f32; 3]> {
-        if let Some(member) = self
+        if let Some((ticket, member)) = self
             .members
-            .values()
-            .find(|member| member.player.id.get() as u64 == target)
+            .iter()
+            .find(|(_, member)| member.player.id.get() as u64 == target)
         {
-            return Some(volley::block_world_position(member.snapshot, block_hash));
+            return Some(self.rotary.get(ticket)
+                .and_then(|state| state.block_world_position(member.snapshot, block_hash))
+                .unwrap_or_else(|| volley::block_world_position(member.snapshot, block_hash)));
         }
         self.bots
             .actor(target)
             .map(|actor| volley::block_world_position(actor.snapshot(), block_hash))
+    }
+
+    pub(crate) fn member_collision_bounds(&self, ticket: &MemberId) -> Option<crate::arena_geometry::CollisionBounds> {
+        let member = self.members.get(ticket)?;
+        Some(crate::arena_geometry::blueprint_collision_bounds_with_poses(
+            &member.plan,
+            member.snapshot.rotation,
+            |position| self.rotary.get(ticket).and_then(|state| state.local_pose(position)),
+        ))
     }
 
     pub(crate) fn has_spec_perm(&self, target: u64, permission: u8) -> bool {
@@ -1566,6 +1852,7 @@ impl ArenaRoom {
         self.clear_repair_block(guid);
         self.invisible_visible_until.remove(&guid);
         self.volleys.invalidate_life(guid);
+        self.cluster_projectiles.retain(|round| !round.waiting_for(guid));
         if let Some((ticket, member)) = self
             .members
             .iter_mut()
@@ -1583,7 +1870,7 @@ impl ArenaRoom {
             .retain(|body| body.intent.tank_guid != guid && body.intent.target_guid != guid);
     }
 
-    /// Settle every other enemy block inside the recovered emit envelope. The
+    /// Settle every other enemy block inside the blast radius. The
     /// direct block is excluded, so one projectile cannot damage it twice.
     #[allow(clippy::too_many_arguments)]
     fn queue_grenade_splash(
@@ -1598,6 +1885,12 @@ impl ArenaRoom {
         blast: combat::GrenadeBlast,
         catalog: &combat::CombatCatalog,
     ) {
+        let base_damage = combat::CombatCatalog::damage_weapon_type(action_type)
+            .and_then(|weapon_type| catalog.weapon_damage(weapon_type))
+            .map_or(base_damage, |profile| profile.damage_vs_module);
+        let action_type = std::str::from_utf8(action_type)
+            .map(|name| catalog.grenade_radial_action(name).as_bytes())
+            .unwrap_or(action_type);
         for hit in volley::grenade_targets(
             self,
             owner,
@@ -1606,6 +1899,11 @@ impl ArenaRoom {
             Some((direct_target, direct_block)),
         ) {
             let Some(route) = self.block_type_of(hit.target, hit.block_hash).map(|block_type| {
+                if self.generator_exposed(hit.target, hit.block_hash, block_type) {
+                    return crate::combat_damage::DamageRoute::Hull {
+                        damage: base_damage, versus_core: false,
+                    };
+                }
                 crate::combat_damage::route_damage_for_action(
                     block_type,
                     action_type,
@@ -1683,6 +1981,7 @@ pub struct HitOutcome {
     pub broken: bool,
     /// The core reached zero and the caller still owns the death flow.
     pub core_broken: bool,
+    before_drop: Vec<crate::arena_infinite::ArenaFrame>,
     pub broadcast: Vec<Vec<u8>>,
     pub victim: Vec<Vec<u8>>,
     /// Game1038 bodies carrying the recovered `destroy_actions` (`overlap_*`)
@@ -1758,6 +2057,7 @@ impl HitOutcome {
             action_type: action_type.to_vec(),
             broken,
             core_broken,
+            before_drop: Vec::new(),
             broadcast,
             victim,
             drop_fx,
@@ -1785,6 +2085,7 @@ impl HitOutcome {
             action_type: Vec::new(),
             broken: false,
             core_broken: false,
+            before_drop: Vec::new(),
             broadcast: vec![crate::arena_messages::combat_sync_shield(
                 target,
                 block_hash,
@@ -1809,6 +2110,12 @@ impl HitOutcome {
                 body: body.clone(),
             })
             .collect::<Vec<_>>();
+        if !self.before_drop.is_empty() {
+            let at = frames.iter().position(|f| {
+                matches!(crate::wire::decode_message_id(&f.body), Some((1022 | 1021, _)))
+            }).expect("broken block has a removal frame");
+            frames.splice(at..at, self.before_drop.iter().cloned());
+        }
         frames.extend(
             self.victim
                 .iter()
@@ -1829,17 +2136,42 @@ impl HitOutcome {
     }
 }
 
-#[derive(Default)]
 pub struct RoomRegistry {
     rooms: BTreeMap<RoomId, ArenaRoom>,
+    pvp_enabled: bool,
+    creative_duel_only: bool,
     /// Shared lazy loader for per-scene triangles; `None` disables scene
     /// geometry and keeps the embedded arena fixture only.
     scene_geometry: Option<crate::scene_triangles::SceneGeometryCache>,
 }
 
+impl Default for RoomRegistry {
+    fn default() -> Self {
+        Self {
+            rooms: BTreeMap::new(),
+            pvp_enabled: true,
+            creative_duel_only: false,
+            scene_geometry: None,
+        }
+    }
+}
+
 impl RoomRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+
+    pub(crate) fn set_damage_policy(&mut self, enabled: bool, creative_duel_only: bool) {
+        if self.pvp_enabled == enabled && self.creative_duel_only == creative_duel_only {
+            return;
+        }
+        self.pvp_enabled = enabled;
+        self.creative_duel_only = creative_duel_only;
+        for room in self.rooms.values_mut() {
+            room.pvp_enabled = enabled;
+            room.creative_duel_only = creative_duel_only;
+        }
     }
     pub fn set_scene_geometry(&mut self, cache: crate::scene_triangles::SceneGeometryCache) {
         self.scene_geometry = Some(cache);
@@ -1907,6 +2239,8 @@ impl RoomRegistry {
             ArenaRoom {
                 world,
                 creative_duels: BTreeSet::new(),
+                pvp_enabled: self.pvp_enabled,
+                creative_duel_only: self.creative_duel_only,
                 physics_epoch: Instant::now(),
                 match_type,
                 pk_1201_combat_started: false,
@@ -1915,6 +2249,7 @@ impl RoomRegistry {
                 accepting_entrants: true,
                 lobby_room_id,
                 members: BTreeMap::new(),
+                rotary: BTreeMap::new(),
                 geometry,
                 bots: crate::arena_bot_runtime::RoomBotRuntime::new(),
                 volleys: volley::VolleyLedger::default(),
@@ -1931,6 +2266,7 @@ impl RoomRegistry {
                 shock_projectiles: Vec::new(),
                 minelayers: combat::mines::RoomMinelayers::default(),
                 emp_projectiles: Vec::new(),
+                energy_areas: Vec::new(),
                 guide_projectiles: Vec::new(),
                 cluster_projectiles: Vec::new(),
                 cluster_showroom_energy: crate::identity::identity_cluster_tracker::RoomShowroomEnergy::default(),
@@ -2438,6 +2774,7 @@ impl RoomRegistry {
             return Vec::new();
         };
         if let Some(member) = room.members.remove(&ticket) {
+            room.rotary.remove(&ticket);
             // A replacement player must not inherit the first player's score
             // or a half-loaded successor. A transport reconnect keeps its
             // member and never enters this removal path.
@@ -2503,123 +2840,10 @@ impl RoomRegistry {
     }
 }
 
-/// Conservative planar overlap for two occupied grid envelopes. 612 robots
-/// can settle to different ground heights, so vertical separation at entry is
-/// not sufficient to keep their hulls apart.
-fn hunt_spawn_overlaps(
-    a: crate::arena_geometry::MovingTankBody,
-    b: crate::arena_geometry::MovingTankBody,
-    margin: f32,
-) -> bool {
-    [0, 2].into_iter().all(|axis| {
-        let separation =
-            (a.position[axis] + a.bounds.center[axis] - b.position[axis] - b.bounds.center[axis])
-                .abs();
-        separation < a.bounds.half_extents[axis] + b.bounds.half_extents[axis] + margin
-    })
-}
+#[path = "arena_spawn.rs"]
+mod spawn;
+pub(crate) use spawn::choose_hunt_spawn;
 
-/// Choose a private 612 robot pose derived from the existing entrance offsets.
-/// Five support rays and horizontal line samples use the room's own exported
-/// model triangles; they do not claim to reconstruct native collision shapes.
-pub(crate) fn choose_hunt_spawn(
-    geometry: Option<&crate::arena_geometry::ArenaGeometry>,
-    initial: crate::client_gameplay::ClientSnapshot,
-    bounds: crate::arena_geometry::CollisionBounds,
-    occupied: &[crate::arena_geometry::MovingTankBody],
-    offsets: &[[f32; 3]],
-    preferred: usize,
-    motion: crate::arena_geometry::BotGeometryBody,
-) -> Option<crate::client_gameplay::ClientSnapshot> {
-    let geometry = geometry?;
-    if offsets.is_empty()
-        || !bounds
-            .center
-            .iter()
-            .chain(bounds.half_extents.iter())
-            .all(|v| v.is_finite())
-        || bounds.half_extents.iter().any(|v| *v <= 0.0)
-    {
-        return None;
-    }
-    let known = geometry.known_bounds();
-    let skin = motion.motion.skin.max(0.0);
-    for ring in 1..=32 {
-        for index in 0..offsets.len() {
-            let offset = offsets[(preferred + index) % offsets.len()];
-            let mut proposed = initial;
-            proposed.pos[0] += offset[0] * ring as f32;
-            proposed.pos[2] += offset[2] * ring as f32;
-            let candidate = crate::arena_geometry::MovingTankBody {
-                position: proposed.pos,
-                bounds,
-            };
-            if occupied
-                .iter()
-                .any(|other| hunt_spawn_overlaps(candidate, *other, skin))
-            {
-                continue;
-            }
-            let low = std::array::from_fn::<_, 3, _>(|axis| {
-                proposed.pos[axis] + bounds.center[axis] - bounds.half_extents[axis]
-            });
-            let high = std::array::from_fn::<_, 3, _>(|axis| {
-                proposed.pos[axis] + bounds.center[axis] + bounds.half_extents[axis]
-            });
-            if (0..3).any(|axis| low[axis] < known.min[axis] || high[axis] > known.max[axis]) {
-                continue;
-            }
-            let corners = [
-                [low[0] + skin, low[2] + skin],
-                [high[0] - skin, low[2] + skin],
-                [high[0] - skin, high[2] - skin],
-                [low[0] + skin, high[2] - skin],
-            ];
-            let center = [
-                proposed.pos[0] + bounds.center[0],
-                proposed.pos[2] + bounds.center[2],
-            ];
-            if corners.iter().chain(std::iter::once(&center)).any(|point| {
-                geometry
-                    .ground_under([point[0], high[1], point[1]])
-                    .is_none_or(|ground| {
-                        ground + skin >= low[1]
-                            || low[1] - ground > crate::world::SPAWN_SNAP_DISTANCE
-                    })
-            }) {
-                continue;
-            }
-            let unobstructed = [low[1] + skin, (low[1] + high[1]) * 0.5, high[1] - skin]
-                .into_iter()
-                .all(|height| {
-                    [(0, 1), (1, 2), (2, 3), (3, 0), (0, 2), (1, 3)]
-                        .into_iter()
-                        .all(|(a, b)| {
-                            geometry.line_of_sight(
-                                [corners[a][0], height, corners[a][1]],
-                                [corners[b][0], height, corners[b][1]],
-                            ) == Some(true)
-                        })
-                });
-            if !unobstructed {
-                continue;
-            }
-            let accepted =
-                match geometry.resolve_motion(motion.capsule, &initial, &proposed, motion.motion) {
-                    Ok(Some(accepted)) => accepted,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        eprintln!("612 bot spawn geometry query failed: {error}");
-                        return None;
-                    }
-                };
-            if (0..3).all(|axis| (accepted.pos[axis] - proposed.pos[axis]).abs() < 0.01) {
-                return Some(proposed);
-            }
-        }
-    }
-    None
-}
 
 /// Allocate scene GUIDs once, independently of the persistent garage record.
 pub fn instantiate_blueprint(plan: &StaticBlueprintData) -> BlueprintData {

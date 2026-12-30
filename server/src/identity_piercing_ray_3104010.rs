@@ -1,10 +1,9 @@
-//! Room-side 3104010 charge and single-hit ray reconstruction.
+//! Room-side 3104010 charge and double-barrel ray reconstruction.
 //!
-//! The recovered skill row supplies the four action lists, charge thresholds,
-//! and cooldown. Saved original frames show the tier-3 pair, but do not show
-//! an attributable hit or HP loss. Lower tiers follow the static row. The
-//! private server retains its existing 40 HP fallback and resolves at most one
-//! target per activation even though two barrel presentation actions play.
+//! The four stages share the same 0.5 s cooldown. The archive has 4,081
+//! paired launches, each with barrels 0 and 1 and a single session. The LAN
+//! reference traces each barrel. Hull values are private calibrations, kept
+//! separate from the unambiguous shield attributes on the ray actions.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -50,8 +49,7 @@ pub(crate) struct PreparedRay {
     aim: Aim,
     attacker: u64,
     block: u64,
-    origin: [f32; 3],
-    direction: [f32; 3],
+    barrels: [Option<BarrelRay>; 2],
     distance: f32,
     damage: u16,
     ray_action: String,
@@ -115,14 +113,10 @@ fn equipment<'a>(
     Ok((member, block, weapon))
 }
 
-fn direction(value: [f32; 3]) -> Option<[f32; 3]> {
-    let length = value
-        .iter()
-        .map(|axis| f64::from(*axis).powi(2))
-        .sum::<f64>()
-        .sqrt();
-    (length.is_finite() && length > f64::EPSILON)
-        .then(|| value.map(|axis| (f64::from(axis) / length) as f32))
+#[derive(Clone, Copy)]
+struct BarrelRay {
+    pos: [f32; 3],
+    dir: [f32; 3],
 }
 
 impl PiercingRayAims {
@@ -240,11 +234,7 @@ impl PiercingRayAims {
         {
             return Err(Reject::InvalidCatalog);
         }
-        let distance = row
-            .get("distance")
-            .and_then(serde_json::Value::as_f64)
-            .map(|distance| distance as f32)
-            .filter(|distance| distance.is_finite() && *distance > 0.0)
+        let distance = combat::charge_ray_hit::raycast_world_distance(catalog, &ray_action)
             .ok_or(Reject::InvalidCatalog)?;
         let hull_action = row
             .get("action")
@@ -259,39 +249,31 @@ impl PiercingRayAims {
             .filter(|action| catalog.actions.contains_key(*action))
             .ok_or(Reject::InvalidCatalog)?
             .to_owned();
-        let damage = combat::reported_shot_damage(block.block_type, weapon.config.damage)
+        let damage = catalog.action_damage(hull_action.as_bytes())
+            .map(|profile| profile.damage_vs_module)
             .ok_or(Reject::InvalidCatalog)?;
         let barrel = member
             .barrels
             .get(block_guid)
             .ok_or(Reject::InvalidBarrel)?;
-        let first_pos = *barrel.positions.first().ok_or(Reject::InvalidBarrel)?;
-        let first_dir = direction(*barrel.directions.first().ok_or(Reject::InvalidBarrel)?)
-            .ok_or(Reject::InvalidBarrel)?;
-        let second_pos = barrel.positions.get(1).copied().unwrap_or(first_pos);
-        let second_dir = direction(barrel.directions.get(1).copied().unwrap_or(first_dir))
-            .ok_or(Reject::InvalidBarrel)?;
-        if !first_pos
-            .iter()
-            .chain(second_pos.iter())
-            .all(|axis| axis.is_finite())
-        {
-            return Err(Reject::InvalidBarrel);
-        }
         let grid = <[i16; 3]>::try_from(block.position.as_slice())
             .map_err(|_| Reject::InvalidEquipment)?;
         let block_hash = combat::grid_position_key(grid);
-        // Use the server's current block position for the one authoritative
-        // ray. Client socket poses remain presentation inputs only.
-        let origin = crate::arena::volley::block_world_position(member.snapshot, block_hash);
-        if !origin.iter().all(|axis| axis.is_finite()) {
-            return Err(Reject::InvalidBarrel);
-        }
+        let origin = room.target_block_center(attacker, block_hash).ok_or(Reject::InvalidBarrel)?;
+        let socket = |index| {
+            combat::skill_emitter::SkillEmitter::checked_barrel_pose(barrel, index, origin)
+                .map(|(pos, dir)| BarrelRay { pos, dir })
+                .ok_or(Reject::InvalidBarrel)
+        };
+        let first = socket(0)?;
+        // Older single-socket senders still see the original action pair.
+        // Do not invent a second physical hit from a missing socket.
+        let second = (barrel.positions.len() > 1).then(|| socket(1)).transpose()?;
         let skin = crate::arena_skills::block_skin_type(&member.plan, *block_guid);
         let session = combat::raycast::session();
         let skill_id = combat::raycast::session();
         let mut frames = Vec::with_capacity(2);
-        for (barrel_idx, (pos, dir)) in [(first_pos, first_dir), (second_pos, second_dir)]
+        for (barrel_idx, BarrelRay { pos, dir }) in [first, second.unwrap_or(first)]
             .into_iter()
             .enumerate()
         {
@@ -337,8 +319,7 @@ impl PiercingRayAims {
             aim,
             attacker,
             block: *block_guid,
-            origin,
-            direction: first_dir,
+            barrels: [Some(first), second],
             distance,
             damage,
             ray_action,
@@ -348,7 +329,7 @@ impl PiercingRayAims {
     }
 
     /// A rejected generic skill never consumes this aim or produces a shot.
-    /// Accepted casts consume it before a single query and shared HP routing.
+    /// Accepted casts consume it once for the whole pair.
     pub(crate) fn commit(
         &mut self,
         room: &mut ArenaRoom,
@@ -369,53 +350,195 @@ impl PiercingRayAims {
             .ok_or(Reject::Stale)?
             .consumed = true;
         output.owner.extend(prepared.frames.iter().cloned());
-        output.observers.extend(prepared.frames);
+        // Release completes the input even when the ray hits no target.
+        output.owner.push(combat::block_message(352, prepared.block));
 
-        let Some(target) = combat::hitscan::find_target(
-            room,
-            prepared.attacker,
-            prepared.origin,
-            prepared.direction,
-            prepared.distance,
-        ) else {
-            return Ok(true);
+        // Both rays see the same geometry. The first cannot open a hole for
+        // the second in a module that existed at the instant of firing.
+        let contacts = prepared.barrels.map(|ray| {
+            let ray = ray?;
+            let (hit, impact) = combat::hitscan::find_contact(
+                room, prepared.attacker, ray.pos, ray.dir, prepared.distance,
+            )?;
+            Some((ray.pos, hit, impact))
+        });
+        prepared.settle_contacts(room, catalog, contacts, output);
+        // The common skill gate queued 366. The 4,081 archived pairs all
+        // deliver both rays and 367 before that success notification.
+        output.observers.splice(0..0, prepared.frames.into_iter()
+            .chain([combat::block_message(367, prepared.block)]));
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContactKind {
+    Direct,
+    Shield,
+    Neighbor,
+}
+
+impl PreparedRay {
+    fn settle_contacts(
+        &self,
+        room: &mut ArenaRoom,
+        catalog: &CombatCatalog,
+        contacts: [Option<([f32; 3], combat::hitscan::HitTarget, [f32; 3])>; 2],
+        output: &mut CombatOutput,
+    ) {
+        // Freeze both overlap sets before either barrel can detach a branch.
+        let kinds = contacts.map(|contact| {
+            if contact.is_some_and(|(_, hit, _)| room.piercer_intercepted(hit, false)) {
+                ContactKind::Shield
+            } else {
+                ContactKind::Direct
+            }
+        });
+        let nearby = std::array::from_fn::<_, 2, _>(|i| match contacts[i] {
+            Some((_, target, impact)) if kinds[i] == ContactKind::Direct
+                && matches!(self.hull_action.as_str(), "damage_3104010_4" | "damage_3104010_5") =>
+                Self::neighbors(room, target, impact),
+            _ => Vec::new(),
+        });
+        let mut accepted = [None; 2];
+        for (index, contact) in contacts.iter().enumerate() {
+            let Some((origin, target, _)) = *contact else { continue };
+            // Notice 3090 counts 4/3/2/1 releases against one tier-one pool.
+            // Both barrels may intersect it, but the shield debit is per cast.
+            if kinds[index] == ContactKind::Shield && accepted[0] == Some(target) {
+                continue;
+            }
+            if self.hit(room, catalog, origin, target, kinds[index], output)
+                || accepted[0] == Some(target)
+            {
+                // A second simultaneous contact on the same plate still has
+                // its own overlap even when the first destroyed the plate.
+                accepted[index] = Some(target);
+            }
+        }
+        for (index, contact) in contacts.into_iter().enumerate() {
+            let Some((origin, _, _)) = contact else { continue };
+            if accepted[index].is_none() {
+                continue;
+            }
+            for &target in &nearby[index] {
+                self.hit(room, catalog, origin, target, ContactKind::Neighbor, output);
+            }
+        }
+    }
+
+    pub(super) fn neighbors(
+        room: &ArenaRoom,
+        target: combat::hitscan::HitTarget,
+        impact: [f32; 3],
+    ) -> Vec<combat::hitscan::HitTarget> {
+        use crate::arena::volley::{BLOCK_SIZE, quaternion_rotate};
+        let (health, plan, snapshot, rotary) = if let Some((ticket, member)) = room.members.iter()
+            .find(|(_, member)| member.player.id.get() as u64 == target.target)
+        {
+            (&member.health, &member.plan, member.snapshot, room.rotary.get(ticket))
+        } else if let (Some(health), Some(actor)) = (room.bots.health(target.target), room.bots.actor(target.target)) {
+            (health, actor.blueprint(), actor.snapshot(), None)
+        } else {
+            return Vec::new();
         };
+        let Some(direct) = health.get(&target.block_hash) else { return Vec::new() };
+        if direct.hp == 0 || combat::is_core(direct.block_type) {
+            return Vec::new();
+        }
+        let [x, y, z, w] = snapshot.rotation;
+        let local = quaternion_rotate([-x, -y, -z, w],
+            std::array::from_fn(|i| (impact[i] - snapshot.pos[i]) / BLOCK_SIZE));
+        let rotations: BTreeMap<_, _> = plan.plan.iter().map(|b| (b.id, b.rotation)).collect();
+        let mut shapes = BTreeMap::new();
+        for block in health.values() {
+            let rotation = rotations.get(&block.block_guid).copied().unwrap_or(0);
+            shapes.entry((block.block_type, rotation)).or_insert_with(|| {
+                let template = crate::arena::rotary::physical_template(block.block_type);
+                // Unknown modules use the same single-cell shape as the raycast.
+                crate::arena::attachment::block_geometry(template, [0; 3], rotation)
+                    .map(|geometry| geometry.cells)
+                    .unwrap_or_else(|_| vec![[0; 3]])
+            });
+        }
+        let cells = |hash, block: &combat::BlockHealth| {
+            let grid = combat::decode_grid_position_key(hash);
+            let pose = rotary.and_then(|state| state.local_pose(grid));
+            let anchor = pose.map_or_else(|| grid.map(f32::from), |(pos, _)| pos);
+            let rotation = rotations.get(&block.block_guid).copied().unwrap_or(0);
+            shapes[&(block.block_type, rotation)].iter().map(move |cell| {
+                let offset = cell.map(|v| v as f32);
+                let rotated = pose.map_or(offset, |(_, delta)| quaternion_rotate(delta, offset));
+                std::array::from_fn::<_, 3, _>(|i| anchor[i] + rotated[i])
+            })
+        };
+        // Limit the overlap to the struck cell, not the full length of a gun.
+        let distance = |p: &[f32; 3]| (0..3).map(|i| (p[i] - local[i]).powi(2)).sum::<f32>();
+        let Some(center) = cells(target.block_hash, direct)
+            .min_by(|a, b| distance(a).total_cmp(&distance(b))) else { return Vec::new() };
+        health.iter().filter_map(|(&hash, block)| {
+            if hash == target.block_hash || block.hp == 0 || combat::is_core(block.block_type) {
+                return None;
+            }
+            let hit = combat::hitscan::HitTarget { block_hash: hash, ..target };
+            let adjacent = cells(hash, block)
+                .any(|p| (0..3).all(|i| (p[i] - center[i]).abs() <= 1.0));
+            (adjacent && !(combat::is_ult_shield_block(block.block_type)
+                && room.piercer_intercepted(hit, true))).then_some(hit)
+        }).collect()
+    }
+
+    fn hit(
+        &self,
+        room: &mut ArenaRoom,
+        catalog: &CombatCatalog,
+        origin: [f32; 3],
+        target: combat::hitscan::HitTarget,
+        kind: ContactKind,
+        output: &mut CombatOutput,
+    ) -> bool {
         let target_ticket = room
             .members
             .iter()
             .find(|(_, member)| member.player.id.get() as u64 == target.target)
             .map(|(ticket, _)| *ticket);
-        let block_type = target_ticket
+        let Some(block) = target_ticket
             .and_then(|ticket| room.members.get(&ticket)?.health.get(&target.block_hash))
             .or_else(|| room.bots.health(target.target)?.get(&target.block_hash))
-            .map(|health| health.block_type)
-            .ok_or(Reject::Stale)?;
-        let action =
-            if combat::is_shield_block(block_type) || combat::is_ult_shield_block(block_type) {
-                &prepared.ray_action
-            } else {
-                &prepared.hull_action
-            };
+            .filter(|health| health.hp > 0)
+        else {
+            return false;
+        };
+        let generator = combat::is_shield_block(block.block_type)
+            || combat::is_ult_shield_block(block.block_type);
+        let action = match kind {
+            ContactKind::Neighbor => "damage_3104010_1",
+            ContactKind::Shield => self.ray_action.as_str(),
+            ContactKind::Direct => self.hull_action.as_str(),
+        };
         let break_core = !room
             .infinite
             .as_ref()
             .is_some_and(|rules| rules.phase() == crate::arena_infinite::ArenaPhase::Running);
         let outcome = match target_ticket {
+            ticket if generator && kind != ContactKind::Shield => room.hit_generator_hull(
+                ticket, target, self.damage, action.as_bytes(), self.attacker, origin, catalog,
+            ),
             Some(ticket) => room.resolve_member_hit(
                 ticket,
                 target.block_hash,
-                prepared.damage,
+                self.damage,
                 action.as_bytes(),
-                prepared.attacker,
-                prepared.origin,
+                self.attacker,
+                origin,
                 break_core,
                 catalog,
             ),
             None => room.resolve_bot_hit_from(
-                prepared.attacker,
+                self.attacker,
                 target.target,
                 target.block_hash,
-                prepared.damage,
+                self.damage,
                 action.as_bytes(),
                 break_core,
                 catalog,
@@ -425,10 +548,11 @@ impl PiercingRayAims {
             room.reveal_after_damage(target.target);
             output.hits.push(CombatHit {
                 outcome,
-                attacker: prepared.attacker,
+                attacker: self.attacker,
                 weapon_type: WEAPON_TYPE,
             });
+            return true;
         }
-        Ok(true)
+        false
     }
 }

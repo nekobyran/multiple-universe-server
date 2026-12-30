@@ -86,7 +86,9 @@ pub fn route_damage_for_action(
             return DamageRoute::UnresolvedShieldDamage;
         }
         let shield_damage = catalog
-            .shield_damage_for_action(action_type)
+            .action_damage(action_type)
+            .and_then(|damage| damage.damage_vs_shield)
+            .or_else(|| catalog.shield_damage_for_action(action_type))
             .or_else(|| {
                 CombatCatalog::damage_weapon_type(action_type).and_then(|weapon_type| {
                     catalog
@@ -100,12 +102,18 @@ pub fn route_damage_for_action(
         };
     }
     let versus_core = is_core(block_type);
+    let action_profile = catalog.action_damage(action_type);
     let damage = if versus_core {
-        CombatCatalog::damage_weapon_type(action_type)
-            .and_then(|weapon_type| catalog.weapon_damage(weapon_type))
-            .map_or(hp_damage, |damage| damage.damage_vs_core)
+        action_profile
+            .map(|damage| damage.damage_vs_core)
+            .or_else(|| {
+                CombatCatalog::damage_weapon_type(action_type)
+                    .and_then(|weapon_type| catalog.weapon_damage(weapon_type))
+                    .map(|damage| damage.damage_vs_core)
+            })
+            .unwrap_or(hp_damage)
     } else {
-        hp_damage
+        action_profile.map_or(hp_damage, |damage| damage.damage_vs_module)
     };
     DamageRoute::Hull {
         damage,

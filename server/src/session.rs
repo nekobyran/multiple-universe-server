@@ -1,7 +1,7 @@
 //! Minimal heartbeat session logic (transport cryptography lives in `transport`):
 //! no-argument heartbeat exchanges only.
 //!
-                                                                         //!   Auth  203 s_heartbeat        -> 201 c_heartbeat      (no args)
+                                                                          //!   Auth  203 s_heartbeat        -> 201 c_heartbeat      (no args)
 //!   Login 205 s_login_heartbeat  -> 206 c_heartbeat      (no args)
 //!   Game   16 s_heartbeat        ->  56 c_heartbeat      (no args)
 //!

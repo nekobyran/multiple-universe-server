@@ -1,4 +1,4 @@
-//! Private-server cell-contact candidate for an admitted pose update.
+//! Private-server cell-contact candidate for humans and autonomous robots.
 //!
 //! A grid cell is an approximation, not the original drill collider. The
 //! room coalesces pose packets before calling this module and uses its common
@@ -26,12 +26,15 @@ use crate::client_gameplay::ClientSnapshot;
 #[path = "arena_occupied_ranges_data.rs"]
 mod occupied;
 
-fn supported(block_type: u32, melee_stage: bool) -> bool {
-    matches!(block_type, 5010 | 5011 | 5012 | 5021 | 5022)
+pub(crate) fn supported(block_type: u32, melee_stage: bool) -> bool {
+    // Physical stage variants have their own occupied cells. Player damage
+    // and cadence still come from the resolved 5010/5011/5020/5021 skills.
+    matches!(block_type, 5010 | 5011 | 5012 | 5021 | 5022
+        | 1005010 | 1005011 | 1005020 | 1005021)
         || (melee_stage && block_type == 5020)
 }
 
-/// Keep 5010's existing anchor-only behavior outside 1012. Both starter melee
+/// Keep 5010's existing anchor-only behavior outside 1012 and 1130. Both starter melee
 /// rows and the four supported variants have no empty cells in these ranges.
 fn weapon_offsets(block_type: u32, rotation: u8, melee_stage: bool) -> Option<Vec<[f32; 3]>> {
     if block_type == 5010 && !melee_stage {
@@ -61,15 +64,55 @@ enum Target {
     Bot(u64),
 }
 
+#[derive(Clone, Copy)]
+enum Authority {
+    Member(MemberId),
+    Bot,
+}
+
 struct TargetView<'a> {
     target: Target,
     guid: u64,
     snapshot: ClientSnapshot,
     health: &'a BTreeMap<u32, BlockHealth>,
+    extra_cells: Vec<(u32, u32)>,
+}
+
+// Contact may be on the tip of a multi-cell part. Only its anchor owns HP.
+fn extra_contact_cells(
+    plan: &crate::trial_messages::BlueprintData,
+    health: &BTreeMap<u32, BlockHealth>,
+) -> Vec<(u32, u32)> {
+    let mut cells = Vec::new();
+    for block in &plan.plan {
+        let Ok(grid) = <[i16; 3]>::try_from(block.position.as_slice()) else {
+            continue;
+        };
+        let anchor = grid_position_key(grid);
+        if !health.get(&anchor).is_some_and(|part| part.hp > 0) {
+            continue;
+        }
+        let geometry = match crate::arena::attachment::block_geometry(
+            block.block_type, grid, block.rotation,
+        ) {
+            Ok(shape) => shape,
+            Err(error) => {
+                eprintln!("trial melee target geometry: {error}");
+                continue;
+            }
+        };
+        for point in geometry.cells {
+            let key = grid_position_key(point.map(|v| v as i16));
+            if key != anchor {
+                cells.push((anchor, key));
+            }
+        }
+    }
+    cells
 }
 
 struct Candidate {
-    owner: MemberId,
+    owner: Authority,
     attacker: u64,
     weapon: EquippedWeapon,
     group: Vec<u64>,
@@ -158,7 +201,7 @@ fn alive(room: &ArenaRoom, guid: u64) -> bool {
 fn candidates(
     room: &ArenaRoom,
     moved: u64,
-    before: ClientSnapshot,
+    _before: ClientSnapshot,
     catalog: &CombatCatalog,
     now: Instant,
 ) -> Vec<Candidate> {
@@ -168,14 +211,11 @@ fn candidates(
         .find(|member| member.player.id.get() as u64 == moved)
         .map(|member| member.snapshot)
         .or_else(|| room.bots.actor(moved).map(|actor| actor.snapshot()));
-    let Some(after) = after else {
+    let Some(_after) = after else {
         return Vec::new();
     };
-    let melee_stage = room.match_type() == 800 && room.map_scene_id() == 111;
-    if !melee_stage && before.pos == after.pos && before.rotation == after.rotation {
-        return Vec::new();
-    }
-    let mut armed = room
+    let melee_stage = room.match_type() == 800 && matches!(room.map_scene_id(), 111 | 122);
+    let armed = room
         .members
         .iter()
         .filter(|(_, member)| {
@@ -190,9 +230,6 @@ fn candidates(
                     .any(|block| supported(block.block_type, melee_stage))
         })
         .peekable();
-    if armed.peek().is_none() {
-        return Vec::new();
-    }
 
     let mut targets = Vec::new();
     for (ticket, member) in &room.members {
@@ -208,6 +245,7 @@ fn candidates(
                 guid,
                 snapshot: member.snapshot,
                 health: &member.health,
+                extra_cells: Vec::new(),
             });
         }
     }
@@ -222,6 +260,11 @@ fn candidates(
                 guid,
                 snapshot: actor.snapshot(),
                 health,
+                extra_cells: if melee_stage && room.map_scene_id() == 122 {
+                    extra_contact_cells(actor.blueprint(), health)
+                } else {
+                    Vec::new()
+                },
             });
         }
     }
@@ -275,17 +318,11 @@ fn candidates(
                 {
                     continue;
                 }
-                if room.is_creative() {
-                    let pair = (attacker.min(target.guid), attacker.max(target.guid));
-                    if !room.creative_duels.contains(&pair) {
-                        continue;
-                    }
-                }
-                for (&target_block, health) in target.health {
-                    if health.hp == 0 {
-                        continue;
-                    }
-                    let target_center = block_world_position(target.snapshot, target_block);
+                let anchors = target.health.iter().filter_map(|(&key, part)| {
+                    (part.hp > 0).then_some((key, key))
+                });
+                for (target_block, contact_cell) in anchors.chain(target.extra_cells.iter().copied()) {
+                    let target_center = block_world_position(target.snapshot, contact_cell);
                     for &offset in &offsets {
                         let Some((_, center)) = cell_pose(member.snapshot, block_hash, offset) else {
                             continue;
@@ -299,7 +336,7 @@ fn candidates(
                             block_hash,
                             offset,
                             target.snapshot,
-                            target_block,
+                            contact_cell,
                             room.geometry.as_deref(),
                             melee_stage,
                         ).is_none()
@@ -311,8 +348,109 @@ fn candidates(
                             .is_none_or(|current| distance_squared < current.distance_squared)
                         {
                             best = Some(Candidate {
-                                owner: *ticket,
+                                owner: Authority::Member(*ticket),
                                 attacker,
+                                weapon: weapon.clone(),
+                                group: group.clone(),
+                                center,
+                                target: target.target,
+                                target_guid: target.guid,
+                                target_block,
+                                distance_squared,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(candidate) = best {
+            result.push(candidate);
+        }
+    }
+    for guid in room.bots.guids() {
+        let (Some(actor), Some(health)) = (room.bots.actor(guid), room.bots.health(guid)) else {
+            continue;
+        };
+        if !actor.is_alive() || !alive(room, guid) {
+            continue;
+        }
+        let plan = actor.blueprint();
+        let snapshot = actor.snapshot();
+        let garage = crate::blueprints::garage_mode(plan.id);
+        let mut best: Option<Candidate> = None;
+        for block in plan
+            .plan
+            .iter()
+            .filter(|block| supported(block.block_type, melee_stage))
+        {
+            let Ok(grid) = <[i16; 3]>::try_from(block.position.as_slice()) else {
+                continue;
+            };
+            let block_hash = grid_position_key(grid);
+            if !health
+                .get(&block_hash)
+                .is_some_and(|part| part.block_guid == block.id && part.hp > 0)
+                || !actor.contact_ready(block.id)
+            {
+                continue;
+            }
+            let Some(weapon) =
+                catalog.weapon(garage, block, EquipmentControl::AutonomousRobot)
+            else {
+                continue;
+            };
+            if !weapon.config.is_melee_attack() || !weapon.config.damage.is_some_and(|d| d > 0) {
+                continue;
+            }
+            let group = cadence_group_blocks(plan, block, &weapon, catalog);
+            let Some(offsets) = weapon_offsets(block.block_type, block.rotation, melee_stage)
+            else {
+                continue;
+            };
+            for target in &targets {
+                if guid != moved && target.guid != moved {
+                    continue;
+                }
+                if !hitscan::targetable_enemy(room, guid, target.guid)
+                    || room.has_spec_perm(target.guid, crate::combat_status::COMBAT_SPEC_IMMUTE)
+                {
+                    continue;
+                }
+                let anchors = target
+                    .health
+                    .iter()
+                    .filter_map(|(&key, part)| (part.hp > 0).then_some((key, key)));
+                for (target_block, contact_cell) in
+                    anchors.chain(target.extra_cells.iter().copied())
+                {
+                    let target_center = block_world_position(target.snapshot, contact_cell);
+                    for &offset in &offsets {
+                        let Some((_, center)) = cell_pose(snapshot, block_hash, offset) else {
+                            continue;
+                        };
+                        let distance_squared: f32 =
+                            (0..3).map(|i| (center[i] - target_center[i]).powi(2)).sum();
+                        if distance_squared > 3.0 * BLOCK_SIZE * BLOCK_SIZE
+                            || cell_contact_offset(
+                                snapshot,
+                                block_hash,
+                                offset,
+                                target.snapshot,
+                                contact_cell,
+                                room.geometry.as_deref(),
+                                melee_stage,
+                            )
+                            .is_none()
+                        {
+                            continue;
+                        }
+                        if best
+                            .as_ref()
+                            .is_none_or(|current| distance_squared < current.distance_squared)
+                        {
+                            best = Some(Candidate {
+                                owner: Authority::Bot,
+                                attacker: guid,
                                 weapon: weapon.clone(),
                                 group: group.clone(),
                                 center,
@@ -336,7 +474,9 @@ fn candidates(
 /// Resolve at most one contact for this accepted move. The caller must process
 /// the returned hit before accepting the next movement.
 /// The existing active-button skill states and damage routing are shared.
-/// Bot attackers and continuous/swept collision are not implemented here.
+/// Swept collision is not implemented here. Callers may pass the same current
+/// pose as both endpoints to recheck a stationary contact; the equipped
+/// skill's or robot's cadence still owns repeated damage.
 pub(crate) fn settle_accepted_move(
     room: &mut ArenaRoom,
     moved: u64,
@@ -349,7 +489,62 @@ pub(crate) fn settle_accepted_move(
         if !alive(room, candidate.attacker) || !alive(room, candidate.target_guid) {
             continue;
         }
-        let Some(member) = room.members.get_mut(&candidate.owner) else {
+        let action = catalog
+            .damage_action_id(candidate.weapon.weapon_type_id)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("damage_{}", candidate.weapon.weapon_type_id));
+        let damage = candidate
+            .weapon
+            .config
+            .damage
+            .expect("candidate has positive damage");
+        let break_core = !room
+            .infinite
+            .as_ref()
+            .is_some_and(|rules| rules.phase() == crate::arena_infinite::ArenaPhase::Running);
+        if matches!(candidate.owner, Authority::Bot) {
+            let block_alive = room
+                .bots
+                .health(candidate.attacker)
+                .is_some_and(|health| {
+                    health.values().any(|block| {
+                        block.block_guid == candidate.weapon.block_guid && block.hp > 0
+                    })
+                });
+            if !block_alive
+                || !room
+                    .bots
+                    .actor(candidate.attacker)
+                    .is_some_and(|actor| actor.contact_ready(candidate.weapon.block_guid))
+            {
+                continue;
+            }
+            let outcome = resolve_candidate(
+                room,
+                &candidate,
+                action.as_bytes(),
+                damage,
+                break_core,
+                catalog,
+            );
+            let Some(outcome) = outcome else {
+                continue;
+            };
+            room.bots
+                .actor_mut(candidate.attacker)
+                .expect("ready bot attacker remains in room")
+                .consume_contact_cooldown(candidate.weapon.block_guid);
+            room.reveal_after_damage(candidate.target_guid);
+            return Some(CombatHit {
+                outcome,
+                attacker: candidate.attacker,
+                weapon_type: candidate.weapon.weapon_type_id,
+            });
+        }
+        let Authority::Member(owner) = candidate.owner else {
+            unreachable!();
+        };
+        let Some(member) = room.members.get_mut(&owner) else {
             continue;
         };
         if !member
@@ -373,44 +568,18 @@ pub(crate) fn settle_accepted_move(
             continue;
         }
         let ready_at = state.ready_at;
-        let action = catalog
-            .damage_action_id(candidate.weapon.weapon_type_id)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("damage_{}", candidate.weapon.weapon_type_id));
-        let damage = candidate
-            .weapon
-            .config
-            .damage
-            .expect("candidate has positive damage");
-        let break_core = !room
-            .infinite
-            .as_ref()
-            .is_some_and(|rules| rules.phase() == crate::arena_infinite::ArenaPhase::Running);
-        let outcome = match candidate.target {
-            Target::Member(ticket) => room.resolve_member_hit(
-                ticket,
-                candidate.target_block,
-                damage,
-                action.as_bytes(),
-                candidate.attacker,
-                candidate.center,
-                break_core,
-                catalog,
-            ),
-            Target::Bot(guid) => room.resolve_bot_hit_from(
-                candidate.attacker,
-                guid,
-                candidate.target_block,
-                damage,
-                action.as_bytes(),
-                break_core,
-                catalog,
-            ),
-        };
+        let outcome = resolve_candidate(
+            room,
+            &candidate,
+            action.as_bytes(),
+            damage,
+            break_core,
+            catalog,
+        );
         let Some(outcome) = outcome else {
             let skills = &mut room
                 .members
-                .get_mut(&candidate.owner)
+                .get_mut(&owner)
                 .expect("owner remains in room")
                 .skills;
             if let Some(previous) = previous {
@@ -420,7 +589,7 @@ pub(crate) fn settle_accepted_move(
             }
             continue;
         };
-        if let Some(member) = room.members.get_mut(&candidate.owner) {
+        if let Some(member) = room.members.get_mut(&owner) {
             for id in &candidate.group {
                 if let Some(state) = member.skills.get_mut(id) {
                     state.ready_at = state.ready_at.max(ready_at);
@@ -435,6 +604,27 @@ pub(crate) fn settle_accepted_move(
         });
     }
     None
+}
+
+fn resolve_candidate(
+    room: &mut ArenaRoom,
+    candidate: &Candidate,
+    action: &[u8],
+    damage: u16,
+    break_core: bool,
+    catalog: &CombatCatalog,
+) -> Option<crate::arena::HitOutcome> {
+    let ticket = match candidate.target {
+        Target::Member(ticket) => Some(ticket),
+        Target::Bot(_) => None,
+    };
+    let hit = super::hitscan::HitTarget {
+        target: candidate.target_guid,
+        block_hash: candidate.target_block,
+    };
+    room.resolve_physical_hit(
+        ticket, hit, damage, action, candidate.attacker, candidate.center, break_core, catalog,
+    )
 }
 
 

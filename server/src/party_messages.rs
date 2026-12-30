@@ -1,6 +1,6 @@
 //! Original party-editor message layouts.
 //!
-                                                                     //! Game2163 `c_sync_my_partys`, Game2164 `c_party_detail`,
+                                                                      //! Game2163 `c_sync_my_partys`, Game2164 `c_party_detail`,
 //! Game2173 `c_sync_party_setting` and Game2182
 //! `c_sync_party_setting_blueprint`. Uplink decoders cover the editor
 //! lifecycle: Game3210 `s_create_party`, Game3200 `s_enter_party_editor`,

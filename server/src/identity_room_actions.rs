@@ -2,15 +2,186 @@
 use super::identity_private_actions::{self as actions, ActionOutput, Features, Request, RoomView};
 use super::*;
 
+#[path = "online_chat.rs"]
+mod online_chat;
+
 impl IdentityCore {
-    pub(super) fn game_private_lobby_op(
+    pub(super) fn active_lobby_room_id(
+        &self,
+        game: &GameSession,
+    ) -> Result<Option<u64>, IdentityError> {
+        if let Some(room_id) = game
+            .arena
+            .and_then(|id| self.rooms.get(id))
+            .and_then(crate::arena::ArenaRoom::lobby_room_id)
+        {
+            return Ok(Some(room_id));
+        }
+        let Some(lobby) = self.lobby.as_ref() else {
+            return Ok(None);
+        };
+        lobby
+            .member_room(game.player)
+            .map_err(IdentityError::Store)
+    }
+
+    fn room_action_error(
+        &mut self,
+        room_id: Option<u64>,
+        guid: u64,
+        message: &str,
+    ) -> Result<Vec<ClearFrame>, IdentityError> {
+        self.emit_private_actions(
+            room_id,
+            Some(guid),
+            actions::error(guid, message),
+        )
+    }
+
+    fn private_mute_room_member(
         &mut self,
         game: &GameSession,
+        guid: u64,
+        target: u64,
+        duration: u32,
+    ) -> Result<Vec<ClearFrame>, IdentityError> {
+        if target == guid {
+            return self.room_action_error(None, guid, "禁言参数无效");
+        }
+        let Some(room_id) = self.active_lobby_room_id(game)? else {
+            return self.room_action_error(None, guid, "你不在当前房间中");
+        };
+        let Some(lobby) = self.lobby.as_ref() else {
+            return self.room_action_error(None, guid, "房间服务不可用");
+        };
+        let Some(snapshot) = lobby.snapshot(room_id).map_err(IdentityError::Store)? else {
+            return self.room_action_error(Some(room_id), guid, "房间不存在");
+        };
+        if lobby.custom_room(room_id).map_err(IdentityError::Store)?.is_none() {
+            return self.room_action_error(
+                Some(room_id), guid, "固定房间不能使用房主禁言");
+        }
+        if snapshot.owner != guid {
+            return self.room_action_error(Some(room_id), guid, "只有房主可以禁言");
+        }
+        if !snapshot.members.contains(&target) {
+            return self.room_action_error(Some(room_id), guid, "目标不在当前房间");
+        }
+        let now = Instant::now();
+        self.room_mutes.retain(|_, until| *until > now);
+        self.room_mutes.insert(
+            (room_id, target),
+            now + Duration::from_secs(u64::from(duration)),
+        );
+        if let Some(ticket) = self.session_ticket_for_guid(target) {
+            self.deliver(
+                ticket,
+                vec![crate::penalty_gate::gm_sync_frame(
+                    crate::penalty_gate::now_seconds(),
+                    duration,
+                )],
+            )?;
+        }
+        self.emit_private_actions(
+            Some(room_id),
+            Some(guid),
+            actions::event(
+                guid,
+                serde_json::json!({"event":"room_mute_ok", "duration":duration}),
+            ),
+        )
+    }
+
+    fn private_set_room_password(
+        &mut self,
+        game: &GameSession,
+        guid: u64,
+        password: &str,
+    ) -> Result<Vec<ClearFrame>, IdentityError> {
+        let Some(lobby) = self.lobby.as_ref() else {
+            return self.room_action_error(None, guid, "房间服务不可用");
+        };
+        let Some(room_id) = lobby.member_room(game.player).map_err(IdentityError::Store)? else {
+            return self.room_action_error(None, guid, "你不在当前房间中");
+        };
+        let value = (!password.is_empty()).then_some(password);
+        if !lobby
+            .set_room_password(room_id, game.player, value)
+            .map_err(IdentityError::Store)?
+        {
+            return self.room_action_error(
+                Some(room_id), guid, "只有房主可以设置房间密码");
+        }
+        self.room_join_grants.retain(|(id, _), _| *id != room_id);
+        self.emit_private_actions(
+            Some(room_id),
+            Some(guid),
+            actions::event(
+                guid,
+                serde_json::json!({"event":"room_password_set_ok"}),
+            ),
+        )
+    }
+
+    fn private_auth_room_password(
+        &mut self,
+        _game: &GameSession,
+        guid: u64,
+        room_id: u64,
+        password: &str,
+    ) -> Result<Vec<ClearFrame>, IdentityError> {
+        let Some(lobby) = self.lobby.as_ref() else {
+            return self.room_action_error(None, guid, "房间服务不可用");
+        };
+        if !lobby.verify_room_password(room_id, password)
+            .map_err(IdentityError::Store)? {
+            return self.emit_private_actions(
+                None,
+                Some(guid),
+                actions::event(
+                    guid,
+                    serde_json::json!({"event":"room_password_error",
+                                       "message":"房间密码错误"}),
+                ),
+            );
+        }
+        let now = Instant::now();
+        self.room_join_grants.retain(|_, until| *until > now);
+        self.room_join_grants.insert(
+            (room_id, guid),
+            now + Duration::from_secs(30),
+        );
+        self.emit_private_actions(
+            None,
+            Some(guid),
+            actions::event(
+                guid,
+                serde_json::json!({"event":"room_password_ok"}),
+            ),
+        )
+    }
+
+    pub(super) fn game_private_lobby_op(
+        &mut self,
+        game: &mut GameSession,
         payload: &[u8],
     ) -> Result<Vec<ClearFrame>, IdentityError> {
+        if let Some(frames) = self.game_lobby_challenge_request(game, payload)? {
+            return Ok(frames);
+        }
         let mut input = Reader::new(payload);
         let text = input.string()?;
         input.finish()?;
+        if let Ok(text) = std::str::from_utf8(&text)
+            && identity_rotary::is_rotary_request(text)
+        {
+            return self.game_rotary_request(game, text);
+        }
+        if let Ok(text) = std::str::from_utf8(&text)
+            && online_chat::is_online_request(text)
+        {
+            return self.game_online_request(game, text);
+        }
         let Some(request) = std::str::from_utf8(&text)
             .ok()
             .and_then(actions::parse_request)
@@ -29,6 +200,9 @@ impl IdentityCore {
             .and_then(|id| self.rooms.get(id))
             .is_some_and(crate::arena::ArenaRoom::is_creative);
         let output = match request {
+            Ok(Request::GarageCompare { first, second }) => {
+                self.garage_compare_event(guid, first, second)
+            }
             Ok(Request::Clan(command)) => {
                 match self.store.execute_clan_action(game.player, command) {
                     Ok(outcome) => {
@@ -53,6 +227,23 @@ impl IdentityCore {
             Ok(
                 Request::DuelInvite { .. } | Request::DuelAnswer { .. } | Request::DuelStop { .. },
             ) if !in_creative => actions::error(guid, "单挑仅在多人创造房间使用"),
+            Ok(Request::RoomPasswordSet { password }) => {
+                return self.private_set_room_password(game, guid, &password);
+            }
+            Ok(Request::RoomPasswordAuth {
+                room_id,
+                password,
+            }) => {
+                return self.private_auth_room_password(
+                    game,
+                    guid,
+                    room_id,
+                    &password,
+                );
+            }
+            Ok(Request::RoomMute { target, duration }) => {
+                return self.private_mute_room_member(game, guid, target, duration);
+            }
             Ok(request) => {
                 let clan = if request == Request::ClanGet {
                     match self.store.player_clan_snapshot(game.player) {
@@ -84,6 +275,54 @@ impl IdentityCore {
             Err(message) => actions::error(guid, message),
         };
         self.emit_private_actions(room_id, Some(guid), output)
+    }
+
+    fn garage_compare_event(&self, actor: u64, first: u32, second: u32) -> ActionOutput {
+        if first == second {
+            return garage_compare_error(actor, "请选择两辆不同的已保存蓝图".to_owned());
+        }
+        let first_plan = match self.saved_compare_blueprint(actor, first) {
+            Ok(plan) => plan,
+            Err(message) => return garage_compare_error(actor, message),
+        };
+        let second_plan = match self.saved_compare_blueprint(actor, second) {
+            Ok(plan) => plan,
+            Err(message) => return garage_compare_error(actor, message),
+        };
+        actions::event(
+            actor,
+            serde_json::json!({
+                "event": "garage_compare",
+                "comparison": crate::garage_compare::compare(
+                    &self.config.combat,
+                    &first_plan,
+                    &second_plan,
+                ),
+            }),
+        )
+    }
+
+    fn saved_compare_blueprint(
+        &self,
+        actor: u64,
+        blueprint_id: u32,
+    ) -> Result<crate::trial_messages::StaticBlueprintData, String> {
+        let player = i64::try_from(actor)
+            .ok()
+            .filter(|player| *player > 0)
+            .map(PlayerId::from_i64)
+            .ok_or_else(|| "玩家身份无效".to_owned())?;
+        let mode = crate::blueprints::garage_mode(blueprint_id);
+        let records = self.store.blueprints(player, mode).map_err(|error| {
+            eprintln!("garage compare blueprint read failed: {error}");
+            "暂时无法读取已保存蓝图".to_owned()
+        })?;
+        let record = records
+            .into_iter()
+            .find(|record| record.id == blueprint_id)
+            .ok_or_else(|| format!("未找到已保存蓝图 #{blueprint_id}"))?;
+        crate::blueprint_codec::decode_static_blueprint(&record.native_data)
+            .map_err(|_| format!("已保存蓝图 #{blueprint_id} 数据损坏"))
     }
 
     /// Notify only affected online players; no roster or application is carried
@@ -384,4 +623,14 @@ impl IdentityCore {
         }
         Ok(())
     }
+}
+
+fn garage_compare_error(actor: u64, message: String) -> ActionOutput {
+    actions::event(
+        actor,
+        serde_json::json!({
+            "event": "garage_compare_error",
+            "message": message,
+        }),
+    )
 }

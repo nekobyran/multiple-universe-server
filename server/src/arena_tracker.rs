@@ -1,10 +1,12 @@
 //! The recovered `skill_tracker` emitter family (4120/4121/4004122) and its
 //! room-owned follow-up shots.
 //!
-//! Native multi-target selection and complete volley size remain unconfirmed.
-//! For a multi-target cast the private server sends one shot per selected
-//! target and selects the closest aim direction; the existing turn rate is
-//! also a private-server approximation.
+//! Saved native volleys contain one emitter per selected target (three, two
+//! and one for the observed three-, two- and one-target casts). Every emitter
+//! carries the complete target list. The saved three-target volley hit the
+//! same aim-near second slot three times, so the service sends the observed
+//! count but keeps its aim-nearest target selection and turn rate marked as
+//! private approximations.
 
 use super::{MunitionShell, MunitionVisual, RoomMunitions, munition_team_key};
 use crate::arena::combat::{
@@ -17,17 +19,18 @@ use crate::trial_messages::{BlueprintBlock, BlueprintData};
 
 /// Equipped blocks whose recovered weapon row is a `skill_tracker` emitter.
 ///
-/// `1004120` resolves to weapon 4120 and `4122` to the 4004122 alias. The
-/// official site row `site2019.sh=10` and the 2023 player table both identify
-/// `1004121` as the second 霜鸟 tier; the recovered damage profile supplies its
-/// single-hit HP value.
+/// `1004120` resolves to weapon 4120 and `4122` to the 4004122 alias. Race and
+/// football select 4123 for block 4120; its recovered `emit_4123` row uses the
+/// same `damage_4120`/`addbuff_4120` action chain. The official site row
+/// `site2019.sh=10` and the 2023 player table both identify `1004121` as the
+/// second 霜鸟 tier; the recovered damage profile supplies its single-hit HP.
 pub(crate) fn is_tracker_block(block_type: u32) -> bool {
     matches!(block_type, 4120 | 4121 | 4122 | 1_004_120 | 1_004_121)
 }
 
 /// The weapon ids that carry a recovered `emit_*` tracker row.
 pub(crate) fn is_tracker_weapon(weapon_type: u32) -> bool {
-    matches!(weapon_type, 4120 | 4121 | 4_004_122 | 1_004_121)
+    matches!(weapon_type, 4120 | 4121 | 4123 | 4_004_122 | 1_004_121)
 }
 
 pub(crate) enum TargetRequest {
@@ -89,8 +92,13 @@ pub(crate) fn request_target(
         }
         targets.push(target);
     }
+    let Ok(grid) = <[i16; 3]>::try_from(block.position.as_slice()) else {
+        return TargetRequest::Invalid;
+    };
+    let origin = super::block_world_position(shooter.snapshot, grid_position_key(grid));
     if targets.len() == 1 {
-        TargetRequest::Single(targets[0])
+        choose_target(room, owner, origin, [0.0; 3], &targets)
+            .map_or(TargetRequest::Invalid, TargetRequest::Single)
     } else {
         let Some(aim) = shooter
             .barrels
@@ -101,10 +109,6 @@ pub(crate) fn request_target(
         else {
             return TargetRequest::Invalid;
         };
-        let Ok(grid) = <[i16; 3]>::try_from(block.position.as_slice()) else {
-            return TargetRequest::Invalid;
-        };
-        let origin = super::block_world_position(shooter.snapshot, grid_position_key(grid));
         choose_target(room, owner, origin, aim, &targets)
             .map_or(TargetRequest::Invalid, TargetRequest::Single)
     }
@@ -141,6 +145,9 @@ fn choose_target(
                 .or_else(|| room.bots.actor(target).map(|actor| actor.snapshot().pos))?;
             let delta = std::array::from_fn::<_, 3, _>(|axis| position[axis] - origin[axis]);
             let distance = delta.iter().map(|v| v * v).sum::<f32>();
+            if distance > crate::arena::combat::LONG_LOCK_RANGE.powi(2) {
+                return None;
+            }
             let direction = unit_vector(delta)?;
             let alignment = (0..3).map(|axis| direction[axis] * aim[axis]).sum::<f32>();
             Some((target, alignment, distance))
@@ -292,9 +299,21 @@ pub(crate) fn prepare(
     let force = number("force")?;
     let up_force = number("up_force")?;
     let gravity = number("custom_gravity")?;
-    let max_range = number("max_distance")?;
+    let collision_radius = catalog
+        .emitter_profile(&weapon.config)
+        .and_then(|profile| profile.collider_radius)
+        .unwrap_or(0.0);
+    // `component_weapon_tracker` inherits the base `_bullet_shoot` path.
+    // Its emit row stores distance in blueprint cells, while the projectile
+    // physics compares against scene units.
+    let max_range = number("max_distance")? * 10.0;
     let lifetime = number("lasting_time")?;
-    if force <= 0.0 || gravity < 0.0 || max_range <= 0.0 || lifetime <= 0.0 {
+    if force <= 0.0
+        || up_force < 0.0
+        || gravity < 0.0
+        || max_range <= 0.0
+        || lifetime <= 0.0
+    {
         return None;
     }
     let barrel = barrel?;
@@ -315,12 +334,7 @@ pub(crate) fn prepare(
         return None;
     }
     let position = std::array::from_fn(|axis| block_pos[axis] + aim[axis] * 5.0);
-    let velocity = [force * aim[0], force * aim[1] + up_force, force * aim[2]];
-    let velocity_length = velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
-    if !velocity_length.is_finite() || velocity_length <= 0.0 {
-        return None;
-    }
-    let direction = velocity.map(|v| v / velocity_length);
+    let direction = aim;
     let skin_type = plan
         .skin_plans
         .iter()
@@ -387,12 +401,20 @@ pub(crate) fn prepare(
         spec: MunitionSpec {
             kind: MunitionKind::Missile,
             damage: f32::from(damage),
-            // The seven observed first speeds are near 1500; force scaling is
-            // an approximation. Upward force improves the observed direction.
-            speed: velocity_length * 10.0,
+            // Native world speed is 10x the blueprint-scale forces. The saved
+            // 4120 first-velocity direction is 150*shoot_dir + 5*world_up.
+            speed: force * 10.0,
+            // Original notices 3231 and 3238 specify 30 m/s² for Frostbird.
+            // The low-speed adventure emitter has a separate propulsion row.
+            forward_acceleration: match weapon_type {
+                4120 | 4121 | 4_004_122 | 4123 => 30.0 * super::BLOCK_SIZE,
+                _ => 0.0,
+            },
+            launch_up_speed: up_force * 10.0,
             gravity,
             max_range,
             lifetime,
+            collision_radius,
             // Native max_steering_v is a velocity, not an angular rate. The
             // existing engine needs a rate; this is a private approximation.
             turn_rate: std::f32::consts::PI,
@@ -536,10 +558,12 @@ fn fire_one(
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), &'static str> {
     let guid = crate::world::next_entity_guid();
     let visual = MunitionVisual {
+        grenade: None,
         guid,
         rotation: prepared.rotation,
         frame_cnt: prepared.frame_cnt,
         ticks_since_update: 0,
+        sent_rest: false,
         skin_type: prepared.skin_type,
     };
     let action_id = format!("emit_{}", prepared.weapon_type);
@@ -592,6 +616,8 @@ fn fire_one(
     world.shells.insert(
         id,
         MunitionShell {
+            muzzle: prepared.position,
+            emitter_tier: None,
             intent: crate::arena_bots::BotFireIntent {
                 shot_id: crate::bot_ai::ShotId(0),
                 tank_guid: prepared.owner,
@@ -601,6 +627,8 @@ fn fire_one(
             },
             weapon_type: prepared.weapon_type,
             damage: prepared.spec.damage as u16,
+            core_damage: prepared.spec.damage as u16,
+            shield_damage: None,
             kind: MunitionKind::Missile,
             blast_radius: 0.0,
             grenade_blast: None,
@@ -608,11 +636,13 @@ fn fire_one(
             visual: Some(visual),
         },
     );
+    let mut launch_velocity = prepared.direction.map(|v| v * prepared.spec.speed);
+    launch_velocity[1] += prepared.spec.launch_up_speed;
     let initial = ClientSnapshot {
         frame_cnt: prepared.frame_cnt,
         pos: prepared.position,
         rotation: prepared.rotation,
-        velocity: prepared.direction.map(|v| v * prepared.spec.speed),
+        velocity: launch_velocity,
         angular_velocity: [0.0; 3],
         grounded: 0,
         in_contact: 0,

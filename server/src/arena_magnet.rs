@@ -171,10 +171,6 @@ where
     {
         return None;
     }
-    let pair = (owner_guid.min(target), owner_guid.max(target));
-    if room.is_creative() && !room.creative_duels.contains(&pair) {
-        return None;
-    }
     // Team matches need an authoritative team for both ends. A missing
     // projection is not evidence that two vehicles are opponents.
     if !room.is_creative()

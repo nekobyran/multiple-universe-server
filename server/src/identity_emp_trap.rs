@@ -7,15 +7,15 @@ use super::{IdentityCore, IdentityError, identity_magnet, unix_millis};
 use crate::arena::RoomId;
 use crate::arena::combat::{
     CombatHit,
-    emp_trap::{EmpEnd, EmpProjectile},
+    emp_trap::{self, EmpEnd, EmpProjectile, area::EnergyArea},
 };
-use crate::arena::volley::munition_tanks;
+use crate::arena::volley::{grenade::projectile_cells, munition_tanks};
 use crate::arena_infinite::{ArenaFrame, ArenaPhase, DamageSource};
 use crate::arena_messages::{self, EmitterDestroyReason};
 
 struct EmpDelivery {
     before_hit: Vec<ArenaFrame>,
-    hit: Option<CombatHit>,
+    hits: Vec<CombatHit>,
     delete: Option<Vec<u8>>,
 }
 
@@ -28,23 +28,71 @@ impl IdentityCore {
             let Some(room) = self.rooms.get_mut(room_id) else {
                 continue;
             };
-            if room.emp_projectiles.is_empty() {
+            if room.emp_projectiles.is_empty() && room.energy_areas.is_empty() {
                 continue;
             }
             if allowed {
                 identity_magnet::refresh_fixed_combat_teams(room, self.mode_matches.get(&room_id));
             }
+            let mut impacts = Vec::new();
             let mut pending: VecDeque<_> = std::mem::take(&mut room.emp_projectiles).into();
             while let Some(projectile) = pending.pop_front() {
-                if let Err(error) = self.tick_emp_projectile(room_id, projectile, now) {
+                if let Err(error) = self.tick_emp_projectile(room_id, projectile, now, &mut impacts) {
                     if let Some(room) = self.rooms.get_mut(room_id) {
                         room.emp_projectiles.extend(pending);
                     }
                     return Err(error);
                 }
             }
+            self.tick_energy_areas(room_id, now, allowed, &impacts)?;
         }
         Ok(())
+    }
+
+    fn tick_energy_areas(
+        &mut self, room_id: RoomId, now: Instant, allowed: bool, impacts: &[[f32; 3]],
+    ) -> Result<(), IdentityError> {
+        let Some(room) = self.rooms.get_mut(room_id) else { return Ok(()) };
+        if room.energy_areas.is_empty() {
+            return Ok(());
+        }
+        let active = allowed && room.accepting_entrants
+            && !room.infinite.as_ref().is_some_and(|r| r.phase() == ArenaPhase::Ended);
+        let mut cancelled = Vec::new();
+        room.energy_areas.retain(|area| {
+            let keep = active && (room.bots.actor(area.owner).is_some()
+                || room.members.values().any(|m| m.player.id.get() as u64 == area.owner));
+            if !keep {
+                cancelled.push(ArenaFrame { to: None, body: area.stop() });
+            }
+            keep
+        });
+        let triggered = emp_trap::area::take_triggered(room, now, impacts);
+        let mut error = self.deliver_emp_frames(room_id, cancelled).err();
+        for area in triggered {
+            let Some(room) = self.rooms.get_mut(room_id) else { break };
+            let delivery = match area.burst(room, &self.config.combat, now) {
+                Ok(mut effects) => {
+                    if let Some(placed) = self.skill_placements.get_mut(&room_id) {
+                        let cells = projectile_cells(room, Some(placed));
+                        emp_trap::area::damage_buildings(room, placed, &cells, area.position,
+                            area.owner, None, &mut effects.frames);
+                    }
+                    EmpDelivery {
+                        before_hit: effects.frames, hits: effects.hits, delete: Some(area.stop()),
+                    }
+                }
+                Err(issue) => {
+                    eprintln!("energy area burst failed: {issue:?}");
+                    error.get_or_insert(IdentityError::Protocol);
+                    EmpDelivery { before_hit: Vec::new(), hits: Vec::new(), delete: Some(area.stop()) }
+                }
+            };
+            if let Err(issue) = self.finish_emp(room_id, area.id, delivery) {
+                error.get_or_insert(issue);
+            }
+        }
+        error.map_or(Ok(()), Err)
     }
 
     fn tick_emp_projectile(
@@ -52,6 +100,7 @@ impl IdentityCore {
         room_id: RoomId,
         mut projectile: EmpProjectile,
         now: Instant,
+        impacts: &mut Vec<[f32; 3]>,
     ) -> Result<(), IdentityError> {
         let allowed = self.held_weapons_allowed(room_id);
         let Some(room) = self.rooms.get_mut(room_id) else {
@@ -67,7 +116,7 @@ impl IdentityCore {
         let weapon_type = projectile.emitter.weapon_type;
         let mut delivery = EmpDelivery {
             before_hit: Vec::new(),
-            hit: None,
+            hits: Vec::new(),
             delete: None,
         };
         let mut keep = false;
@@ -78,7 +127,12 @@ impl IdentityCore {
                 .clone()
                 .unwrap_or_else(|| self.arena_geometry.clone());
             let tanks = munition_tanks(room);
-            match projectile.advance(&geometry, &tanks, now) {
+            let cells = if weapon_type == emp_trap::WEAPON {
+                projectile_cells(room, self.skill_placements.get(&room_id))
+            } else {
+                Vec::new()
+            };
+            match projectile.advance_scene(&geometry, &tanks, &cells, now) {
                 Ok(tick) => {
                     projectile.emitter.pose.frame_cnt =
                         projectile.emitter.pose.frame_cnt.wrapping_add(1);
@@ -89,11 +143,23 @@ impl IdentityCore {
                     });
                     match tick.end {
                         None => keep = true,
-                        Some(end @ EmpEnd::Collision { .. }) => {
+                        Some(end @ EmpEnd::Collision { target, .. }) => {
                             match projectile.impact(room, &self.config.combat, end, now) {
                                 Ok(effects) => {
                                     delivery.before_hit.extend(effects.frames);
-                                    delivery.hit = effects.hit;
+                                    delivery.hits = effects.hits;
+                                    let building = target.filter(|t| t.block == 0);
+                                    if weapon_type == emp_trap::WEAPON
+                                        && (building.is_some() || delivery.hits.iter().any(|h| h.outcome.shield.is_none()))
+                                    {
+                                        impacts.push(tick.position);
+                                        if let Some(placed) = self.skill_placements.get_mut(&room_id) {
+                                            emp_trap::area::damage_buildings(room, placed, &cells,
+                                                tick.position, projectile.emitter.owner,
+                                                Some((building.map_or(0, |t| t.player), projectile.growth())),
+                                                &mut delivery.before_hit);
+                                        }
+                                    }
                                 }
                                 Err(error) => eprintln!("emp trap {guid} impact failed: {error:?}"),
                             }
@@ -102,6 +168,19 @@ impl IdentityCore {
                                 weapon_type,
                                 EmitterDestroyReason::Hit,
                             ));
+                        }
+                        Some(EmpEnd::Expired { .. }) if weapon_type == emp_trap::WEAPON => {
+                            let reason = if projectile.bounced {
+                                EmitterDestroyReason::Hit
+                            } else {
+                                EmitterDestroyReason::SelfBomb
+                            };
+                            let area = EnergyArea::new(room, &projectile, projectile.last_tick);
+                            delivery.before_hit.push(ArenaFrame {
+                                to: None, body: arena_messages::delete_emitter(guid, weapon_type, reason),
+                            });
+                            delivery.before_hit.push(ArenaFrame { to: None, body: area.start() });
+                            room.energy_areas.push(area);
                         }
                         Some(EmpEnd::Expired { .. } | EmpEnd::OutOfRange { .. }) => {
                             delivery.delete = Some(arena_messages::delete_emitter(
@@ -132,10 +211,16 @@ impl IdentityCore {
         if keep {
             room.emp_projectiles.push(projectile);
         }
+        self.finish_emp(room_id, guid, delivery)
+    }
+
+    fn finish_emp(
+        &mut self, room_id: RoomId, guid: u64, delivery: EmpDelivery,
+    ) -> Result<(), IdentityError> {
         // A disconnected recipient must not leave an already-applied shield
         // hit without its central settlement or prevent emitter cleanup.
         let mut error = self.deliver_emp_frames(room_id, delivery.before_hit).err();
-        if let Some(hit) = delivery.hit {
+        for hit in delivery.hits {
             let result = unix_millis()
                 .and_then(|millis| {
                     self.room_hit_tick(

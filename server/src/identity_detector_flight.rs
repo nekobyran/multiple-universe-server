@@ -1,12 +1,13 @@
 //! Authoritative flight and contact handoff for the 3111020 detector.
 //!
 //! The recovered `emit_3111020` row names force 150, range 150, zero gravity,
-//! and a three-second flight limit. This server privately treats force 150 as
-//! a straight-line speed of 150 units/s. The shared room scene sweeps a centre
-//! line rather than the row's configured volume. A world or vehicle contact
-//! can create a detector; range, expiry, and an identified active ultimate
-//! shield cannot. No original dynamic sample establishes the shield surface,
-//! a visible attached model, or whether a detector follows a moving vehicle.
+//! and a three-second flight limit. The `weapon_shock_bomb` component inherits
+//! the base `_bullet_shoot` and projectile physics. It therefore starts at
+//! 1,500 scene units/s and has a 1,500-unit range. Its type-0 body carries the
+//! recovered two-unit collider radius. A world or vehicle contact can create a
+//! detector; range, expiry, and an identified active ultimate shield cannot.
+//! No original dynamic sample establishes the shield surface, a visible
+//! attached model, or whether a detector follows a moving vehicle.
 //!
 //! `DetectorImpact` supplies the real contact and target to the room. Creating
 //! a `DetectorEntity` does not itself attach a client model or follow a tank;
@@ -31,8 +32,10 @@ use crate::munitions::{
 use crate::trial_messages::BlueprintBlock;
 
 pub(crate) const WEAPON_TYPE: u32 = 3_111_020;
-const PRIVATE_SPEED: f32 = 150.0;
-const FLIGHT_RANGE: f32 = 150.0;
+const NATIVE_SPEED: f32 = 1_500.0;
+/// `emit_3111020.geom` is a type-0 body with `size = [2, 0, 0]`.
+const NATIVE_COLLIDER_RADIUS: f32 = 2.0;
+const NATIVE_RANGE: f32 = 1_500.0;
 const FLIGHT_LIFETIME: f64 = 3.0;
 
 pub(crate) fn manages(weapon_type: u32) -> bool {
@@ -79,40 +82,66 @@ pub(crate) fn prepare(
         return Err(DetectorLaunchError::WrongWeapon);
     }
     let (emitter, frames) =
-        SkillEmitter::prepare_with_speed(catalog, member, block, weapon, request, PRIVATE_SPEED)
+        SkillEmitter::prepare_with_speed(catalog, member, block, weapon, request, NATIVE_SPEED)
             .ok_or(DetectorLaunchError::InvalidEmitter)?;
-    let mut engine = MunitionEngine::new(BOT_TICK_SECONDS)?;
-    let origin = MunitionOrigin {
-        owner: emitter.owner,
+    let projectile = DetectorProjectile::from_emitter(
+        emitter,
+        frames[0].clone(),
         team,
-        weapon: u64::from(emitter.weapon_type),
-        block: emitter.block,
-    };
-    let spec = MunitionSpec {
-        kind: MunitionKind::LineProjectile,
-        speed: PRIVATE_SPEED,
-        // The room applies its exact range and lifetime boundaries before a
-        // complete fixed step can hit something beyond either boundary.
-        friendly_fire: true,
-        ..MunitionSpec::NONE
-    };
-    let (id, _) = engine.fire(origin, spec, emitter.pose.pos, emitter.direction, None)?;
-    Ok((
-        DetectorProjectile {
+        now,
+    )?;
+    Ok((projectile, frames))
+}
+
+/// Build the detector flight from an admitted player or robot emitter. The
+/// caller owns equipment, ammunition, cooldown and replay decisions.
+pub(crate) fn projectile_from_emitter(
+    emitter: SkillEmitter,
+    created: Vec<u8>,
+    team: u32,
+    now: Instant,
+) -> Result<DetectorProjectile, DetectorLaunchError> {
+    DetectorProjectile::from_emitter(emitter, created, team, now)
+}
+
+impl DetectorProjectile {
+    fn from_emitter(
+        emitter: SkillEmitter,
+        created: Vec<u8>,
+        team: u32,
+        now: Instant,
+    ) -> Result<Self, DetectorLaunchError> {
+        let mut engine = MunitionEngine::new(BOT_TICK_SECONDS)?;
+        let origin = MunitionOrigin {
+            owner: emitter.owner,
+            team,
+            weapon: u64::from(emitter.weapon_type),
+            block: emitter.block,
+        };
+        let spec = MunitionSpec {
+            kind: MunitionKind::LineProjectile,
+            speed: NATIVE_SPEED,
+            collision_radius: NATIVE_COLLIDER_RADIUS,
+            // The room applies its exact range and lifetime boundaries before a
+            // complete fixed step can hit something beyond either boundary.
+            friendly_fire: true,
+            ..MunitionSpec::NONE
+        };
+        let (id, _) = engine.fire(origin, spec, emitter.pose.pos, emitter.direction, None)?;
+        Ok(Self {
             start: emitter.pose.pos,
             position: emitter.pose.pos,
             direction: emitter.direction,
             emitter,
             engine,
             id,
-            created: frames[0].clone(),
+            created,
             launched_at: now,
             last_tick: now,
             age: 0.0,
             carry: 0.0,
-        },
-        frames,
-    ))
+        })
+    }
 }
 
 pub(crate) struct DetectorProjectile {
@@ -396,7 +425,7 @@ impl DetectorProjectile {
                 .sum::<f32>();
             let query = LimitedScene {
                 scene,
-                range_left: (FLIGHT_RANGE - distance).max(0.0),
+                range_left: (NATIVE_RANGE - distance).max(0.0),
                 bounds,
             };
             let start = self.position;
@@ -412,7 +441,7 @@ impl DetectorProjectile {
                             .map(|axis| (point[axis] - start[axis]).powi(2))
                             .sum::<f32>()
                             .sqrt();
-                        let fraction = (f64::from(distance) / (f64::from(PRIVATE_SPEED) * step))
+                        let fraction = (f64::from(distance) / (f64::from(NATIVE_SPEED) * step))
                             .clamp(0.0, 1.0);
                         self.position = point;
                         end = Some(FlightEnd::Contact {
@@ -459,9 +488,9 @@ impl DetectorProjectile {
             self.position = snapshot.position;
             velocity = snapshot.velocity;
             self.age += step;
-            if self.age + 1e-9 >= f64::from(FLIGHT_RANGE / PRIVATE_SPEED) {
+            if self.age + 1e-9 >= f64::from(NATIVE_RANGE / NATIVE_SPEED) {
                 self.position = std::array::from_fn(|axis| {
-                    self.start[axis] + self.direction[axis] * FLIGHT_RANGE
+                    self.start[axis] + self.direction[axis] * NATIVE_RANGE
                 });
                 end = Some(FlightEnd::Range);
                 break;

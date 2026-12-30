@@ -66,6 +66,14 @@ impl IdentityCore {
             for body in frames.broadcast {
                 self.broadcast_room(room_id, body, None)?;
             }
+            for (owner, block) in frames.completed {
+                self.deliver(owner, vec![crate::arena::combat::block_message(352, block)])?;
+                self.broadcast_room(
+                    room_id,
+                    crate::arena::combat::block_message(367, block),
+                    Some(owner),
+                )?;
+            }
         }
         Ok(())
     }

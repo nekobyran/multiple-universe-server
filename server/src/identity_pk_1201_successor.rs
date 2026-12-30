@@ -393,8 +393,7 @@ impl IdentityCore {
         self.remote_bombs.discard_room(room_id);
         self.bombardments.discard_room(room_id);
         self.pending_physics.remove(&room_id);
-        self.shield_hit_last.retain(|key, _| key.0 != room_id);
-        self.auto_gun_last_hit.retain(|key, _| key.0 != room_id);
+        self.reported_last_hit.retain(|key, _| key.0 != room_id);
         self.auto_gun_notes.retain(|key| key.0 != room_id);
         self.weapon_cd_gate.retain(|key, _| key.0 != room_id);
         self.ult_ready_gate.retain(|key, _| key.0 != room_id);

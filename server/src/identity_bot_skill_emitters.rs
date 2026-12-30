@@ -16,6 +16,7 @@ pub(super) fn launch(
     weapon: &EquippedWeapon,
     intent: BotFireIntent,
     geometry: &ArenaGeometry,
+    placements: Option<&crate::arena_skills::PlacedSkills>,
     now: Instant,
 ) -> Option<Vec<Vec<u8>>> {
     let mine_scene = if mines::manages(weapon.weapon_type_id) {
@@ -48,6 +49,10 @@ pub(super) fn launch(
             return None;
         }
     };
+    let detector_created = (prepared.family == BotSkillFamily::Detector)
+        .then(|| prepared.frames[0].clone());
+    let guide_created = (prepared.family == BotSkillFamily::Guide)
+        .then(|| prepared.frames[0].clone());
     let mut frames = if prepared.family == BotSkillFamily::VentureEmp {
         Vec::with_capacity(6)
     } else {
@@ -76,12 +81,121 @@ pub(super) fn launch(
             };
             room.shock_projectiles.push(projectile);
         }
+        BotSkillFamily::Flash => {
+            let team = crate::arena_skills::team_of(room, emitter.owner);
+            let Some(projectile) =
+                crate::identity::identity_flash::FlashProjectile::from_emitter(emitter, team, now)
+            else {
+                eprintln!(
+                    "robot flash projectile {} could not start",
+                    intent.tank_guid
+                );
+                return None;
+            };
+            room.flash_projectiles.push(projectile);
+        }
+        BotSkillFamily::Detector => {
+            let team = crate::arena_skills::team_of(room, emitter.owner);
+            let Some(created) = detector_created else {
+                eprintln!(
+                    "robot detector for {} lost its launch frame",
+                    intent.tank_guid
+                );
+                return None;
+            };
+            let projectile = match crate::identity_detector_flight::projectile_from_emitter(
+                emitter, created, team, now,
+            ) {
+                Ok(projectile) => projectile,
+                Err(error) => {
+                    eprintln!(
+                        "robot detector for {} could not launch: {error}",
+                        intent.tank_guid
+                    );
+                    return None;
+                }
+            };
+            room.detector_flights.push(projectile);
+        }
+        BotSkillFamily::Balloon => {
+            let launch = match room.balloon_bombs.launch_robot(
+                catalog,
+                &emitter,
+                prepared.block_hash,
+                now,
+            ) {
+                Ok(launch) => launch,
+                Err(error) => {
+                    eprintln!(
+                        "robot balloon for {} could not launch: {error:?}",
+                        intent.tank_guid
+                    );
+                    return None;
+                }
+            };
+            match launch.presentation() {
+                Ok(frame) => frames.push(frame),
+                Err(error) => {
+                    room.balloon_bombs.discard_flight(launch.projectile_guid);
+                    eprintln!(
+                        "robot balloon emitter encoding failed for {}: {error}",
+                        intent.tank_guid
+                    );
+                    return None;
+                }
+            }
+        }
+        BotSkillFamily::Guide => {
+            let Some(create_frame) = guide_created else {
+                eprintln!(
+                    "robot guide missile for {} lost its launch frame",
+                    intent.tank_guid
+                );
+                return None;
+            };
+            let projectile = match crate::identity::identity_guide_3604010::launch_bot(
+                room,
+                emitter,
+                intent.target_guid,
+                create_frame,
+                geometry,
+                placements,
+                now,
+            ) {
+                Ok(projectile) => projectile,
+                Err(error) => {
+                    eprintln!(
+                        "robot guide missile for {} could not launch: {error:?}",
+                        intent.tank_guid
+                    );
+                    return None;
+                }
+            };
+            room.guide_projectiles.push(projectile);
+        }
+        BotSkillFamily::AirDefence => {
+            let mut airdefence = std::mem::take(&mut room.airdefence);
+            let result = airdefence.launch_bot(room, emitter, geometry, placements, now);
+            room.airdefence = airdefence;
+            if let Err(error) = result {
+                eprintln!(
+                    "robot air defence for {} could not launch: {error:?}",
+                    intent.tank_guid
+                );
+                return None;
+            }
+        }
         BotSkillFamily::Mine => {
             let team = crate::arena_skills::team_of(room, emitter.owner);
+            let shot = prepared.mine_shot.expect("minelayer launch has a shot");
+            if let Some(muzzle) = shot.muzzle_action(catalog, &weapon.config, emitter.owner, emitter.block) {
+                frames.insert(0, muzzle);
+            }
             let projectile = match mines::MineProjectile::from_emitter(
                 prepared.block_type,
                 team,
                 emitter,
+                shot,
                 now,
             ) {
                 Ok(projectile) => projectile,
@@ -94,6 +208,28 @@ pub(super) fn launch(
                 }
             };
             room.minelayers.flight.push(projectile);
+        }
+        BotSkillFamily::Emp => {
+            let team = crate::arena_skills::team_of(room, emitter.owner);
+            let projectile = match emp_trap::EmpProjectile::from_emitter(
+                catalog,
+                intent.block_guid,
+                prepared.block_type,
+                weapon,
+                emitter,
+                team,
+                now,
+            ) {
+                Ok(projectile) => projectile,
+                Err(error) => {
+                    eprintln!(
+                        "robot emp for {} could not launch: {error:?}",
+                        intent.tank_guid
+                    );
+                    return None;
+                }
+            };
+            room.emp_projectiles.push(projectile);
         }
         BotSkillFamily::VentureEmp => {
             let team = crate::arena_skills::team_of(room, emitter.owner);

@@ -210,7 +210,6 @@ where
         .members
         .iter()
         .find(|(_, member)| member.player.id.get() as u64 == target)?;
-    let pair = (owner_guid.min(target), owner_guid.max(target));
     if !online(*ticket)
         || !member.entered
         || member.dismantled
@@ -219,7 +218,6 @@ where
         || !hitscan::targetable_enemy(room, owner_guid, target)
         || room.has_spec_perm(target, crate::combat_status::COMBAT_SPEC_IMMUTE)
         || room.has_spec_perm(target, crate::combat_status::COMBAT_SPEC_INVISIBLE)
-        || (room.is_creative() && !room.creative_duels.contains(&pair))
     {
         return None;
     }

@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#faf8ff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#121318" media="(prefers-color-scheme: dark)">
+  <title>astracraft · 模组工作台</title>
+  <link rel="stylesheet" href="/mods.css">
+  <script src="/mods.js" defer></script>
+</head>
+<body>
+  <header class="top-bar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M12 2 3 7v10l9 5 9-5V7l-9-5zm0 2.3L18.8 8 12 11.7 5.2 8 12 4.3zM5 9.7l6 3.3v6.4l-6-3.3V9.7zm8 9.7V13l6-3.3v6.4l-6 3.3z"/></svg>
+      </span>
+      <div>
+        <h1>astracraft</h1>
+        <p>模组工作台</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <a class="button outlined" href="/">返回控制台</a>
+      <a class="button outlined" href="/api/mods/join-dependencies" target="_blank" rel="noopener">入服需求 JSON</a>
+      <button class="button tonal" id="refreshButton" type="button" hidden>刷新</button>
+      <button class="button text" id="signOutButton" type="button" hidden>退出</button>
+    </div>
+  </header>
+
+  <main class="page-shell">
+    <section class="auth-card card" id="authPanel" aria-labelledby="authTitle">
+      <div class="auth-copy">
+        <span class="eyebrow">管理员认证</span>
+        <h2 id="authTitle">连接本服模组管理</h2>
+        <p>使用现有管理员会话、管理访问文件或 Bearer 密钥。身份与写权限沿用服务器管理员账户，不另建账号。</p>
+      </div>
+      <form id="authForm" class="auth-form">
+        <label class="field">
+          <span>管理员 Token</span>
+          <input id="tokenInput" name="token" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 access profile 中的 admin_token">
+        </label>
+        <div class="form-actions">
+          <button class="button filled" id="connectButton" type="submit">连接</button>
+          <label class="button outlined file-button">
+            导入管理访问文件
+            <input id="accessFile" type="file" accept=".json,application/json">
+          </label>
+        </div>
+        <p class="hint" id="authHint" role="status"></p>
+      </form>
+    </section>
+
+    <div id="workspace" hidden>
+      <section class="hero card">
+        <div>
+          <span class="eyebrow">声明式本服扩展</span>
+          <h2>本服模组与入服交付</h2>
+          <p class="muted">上传工作台导出的模组包，核对依赖、配套能力和服务端能力。服务端只读取声明数据，不运行上传的代码，也不接收原始游戏素材。</p>
+        </div>
+        <div class="identity-chip" id="identityChip" aria-live="polite"></div>
+      </section>
+
+      <section class="metrics-grid" aria-label="概览">
+        <article class="metric-card">
+          <span class="metric-label">已安装包</span>
+          <strong id="metricInstalled">0</strong>
+          <small id="metricSelected">已解析 0 个</small>
+        </article>
+        <article class="metric-card">
+          <span class="metric-label">本服状态</span>
+          <strong id="metricReady">检查中</strong>
+          <small id="metricServer">local</small>
+        </article>
+        <article class="metric-card">
+          <span class="metric-label">自定义主页</span>
+          <strong id="metricHome">默认</strong>
+          <small id="metricHomeMode">both</small>
+        </article>
+        <article class="metric-card">
+          <span class="metric-label">服务端功能</span>
+          <strong id="metricServices">0</strong>
+          <small id="metricUploadPolicy">声明式 · 不执行代码</small>
+        </article>
+      </section>
+
+      <div id="alertRegion" class="alert-region" aria-live="polite"></div>
+
+      <section class="content-grid">
+        <article class="card upload-card">
+          <div class="card-heading">
+            <div>
+              <span class="eyebrow">本服安装</span>
+              <h3>上传单个模组包</h3>
+            </div>
+            <span class="chip" id="runtimeVersionChip">runtime</span>
+          </div>
+          <p class="muted">选择工作台导出的 <code>.acmod</code> 或 <code>.json</code> 包。上传只进入已安装列表，不会立刻启用；切换启用状态前会先核对依赖和能力。</p>
+          <div class="file-row">
+            <label class="field grow">
+              <span>模组包文件</span>
+              <input id="packageFile" type="file" accept=".acmod,.json,application/json">
+            </label>
+            <button class="button filled" id="installPackageButton" type="button">上传安装</button>
+          </div>
+          <p class="hint" id="packageUploadHint" role="status"></p>
+        </article>
+
+        <article class="card upload-card">
+          <div class="card-heading">
+            <div>
+              <span class="eyebrow">工作台交付</span>
+              <h3>安装交付目录配置</h3>
+            </div>
+            <span class="chip">server-config.json</span>
+          </div>
+          <p class="muted">选择工作台交付目录中的 <code>server-config.json</code>。服务端会还原其中的模组清单并一次核对、启用整套交付。</p>
+          <div class="file-row">
+            <label class="field grow">
+              <span>交付配置文件</span>
+              <input id="deploymentFile" type="file" accept=".json,application/json">
+            </label>
+            <button class="button tonal" id="installDeploymentButton" type="button">导入并切换</button>
+          </div>
+          <p class="hint" id="deploymentUploadHint" role="status"></p>
+        </article>
+      </section>
+
+      <section class="card" aria-labelledby="packagesTitle">
+        <div class="card-heading">
+          <div>
+            <span class="eyebrow">本服选择</span>
+            <h3 id="packagesTitle">已安装模组</h3>
+          </div>
+          <div class="inline-actions">
+            <button class="button outlined" id="clearSelectionButton" type="button">停用全部</button>
+          </div>
+        </div>
+        <div id="packagesEmpty" class="empty-state">
+          <strong>还没有上传模组包</strong>
+          <span>先上传单个包或工作台交付的 server-config.json。</span>
+        </div>
+        <div id="packagesList" class="package-list"></div>
+      </section>
+
+      <section class="content-grid two">
+        <article class="card" aria-labelledby="homeTitle">
+          <div class="card-heading">
+            <div>
+              <span class="eyebrow">客户端内容</span>
+              <h3 id="homeTitle">服主自定义主页</h3>
+            </div>
+            <span class="chip" id="homeStateChip">默认</span>
+          </div>
+          <div id="homeSummary" class="stack"></div>
+          <details class="json-details">
+            <summary>查看客户端 lobby 交付 JSON</summary>
+            <pre id="lobbyJson"></pre>
+          </details>
+        </article>
+
+        <article class="card" aria-labelledby="runtimeTitle">
+          <div class="card-heading">
+            <div>
+              <span class="eyebrow">只读入服信息</span>
+              <h3 id="runtimeTitle">入服核对与运行交付</h3>
+            </div>
+            <span class="chip" id="joinReadyChip">未核对</span>
+          </div>
+          <div class="stack">
+            <div class="copy-row">
+              <code>/api/mods/join-dependencies</code>
+              <a class="button text" href="/api/mods/join-dependencies" target="_blank" rel="noopener">打开</a>
+            </div>
+            <div class="copy-row">
+              <code>/api/mods/server-runtime</code>
+              <a class="button text" href="/api/mods/server-runtime" target="_blank" rel="noopener">打开</a>
+            </div>
+            <div class="copy-row">
+              <code>/api/mods/client-lobby</code>
+              <a class="button text" href="/api/mods/client-lobby" target="_blank" rel="noopener">打开</a>
+            </div>
+          </div>
+          <div id="requirementSummary" class="stack"></div>
+          <details class="json-details">
+            <summary>查看 join-dependencies.json</summary>
+            <pre id="joinJson"></pre>
+          </details>
+        </article>
+      </section>
+
+      <section class="content-grid two">
+        <article class="card" aria-labelledby="serverUiTitle">
+          <div class="card-heading">
+            <div>
+              <span class="eyebrow">服务端界面</span>
+              <h3 id="serverUiTitle">已启用的服务端界面声明</h3>
+            </div>
+            <span class="chip" id="serverUiChip">0</span>
+          </div>
+          <div id="serverUiList" class="extension-list"></div>
+        </article>
+
+        <article class="card" aria-labelledby="servicesTitle">
+          <div class="card-heading">
+            <div>
+              <span class="eyebrow">服务端能力</span>
+              <h3 id="servicesTitle">已生效的服务功能声明</h3>
+            </div>
+            <span class="chip" id="servicesChip">0</span>
+          </div>
+          <div id="servicesList" class="extension-list"></div>
+        </article>
+      </section>
+
+      <section class="card" aria-labelledby="artifactsTitle">
+        <div class="card-heading">
+          <div>
+            <span class="eyebrow">持久化产物</span>
+            <h3 id="artifactsTitle">本服交付文件</h3>
+          </div>
+          <span class="chip" id="deploymentChip">待生成</span>
+        </div>
+        <div id="artifactSummary" class="artifact-grid"></div>
+      </section>
+    </div>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

@@ -15,7 +15,11 @@ impl IdentityCore {
             && !self
             .mode_matches
             .get(&room_id)
-            .is_some_and(|mode| mode.is_preparing_capture() || mode.is_ended())
+            .is_some_and(|mode| {
+                mode.is_preparing_capture()
+                    || mode.is_ended()
+                    || !mode.weapons_allowed()
+            })
     }
 
     fn gravity_ball_snapshot(&self, room_id: RoomId) -> Option<BallSnapshot> {

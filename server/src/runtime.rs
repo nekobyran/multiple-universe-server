@@ -815,6 +815,7 @@ fn start_inner(
     let mut core = core.with_shop_gifts(shop_gifts)
     .with_social(social)
     .with_client_db(&config.db_path)
+    .with_workbench_mods(config_path)
     .with_arena_bots(
         config.bot_blueprint_account,
         config.bot_blueprint_garage_mode,
@@ -847,6 +848,17 @@ fn start_inner(
         core = core.with_live_state(live);
     }
     core.ensure_configured_social_lobby()?;
+    crate::online_discovery::register_game(
+        &config.db_path,
+        config.auth_port,
+        config.login_port,
+        config.game_port,
+    )
+    .map_err(|error| RuntimeError::Io(std::io::Error::other(error)))?;
+    if profile_path.is_some() {
+        crate::online_rooms::register_embedded_database(&config.db_path)
+            .map_err(|error| RuntimeError::Io(std::io::Error::other(error)))?;
+    }
     eprintln!("group chat: {}", core.group_chat_status());
     let shared = std::sync::Arc::new(std::sync::Mutex::new(core));
 

@@ -6,6 +6,7 @@
 //!   server create-player <config.json> <name> <pairing-output.json>
 //!   server seed-accounts <config.json> <protected-input.json>
 //!   server export-account-profile <config.json> <protected-input.json> <new-output.json>
+//!   server verify-save <player.wxsave>
 //!
 //! `serve` runs the auth, login and game listeners from one shared identity
 //! core. Each socket performs the clear `c_encrypt_start(seed)` handshake and
@@ -30,6 +31,7 @@ usage:
   server create-player <config.json> <name> <pairing-output.json>
   server seed-accounts <config.json> <protected-input.json>
   server export-account-profile <config.json> <protected-input.json> <new-output.json>
+  server verify-save <player.wxsave>
   server create-admin <access-profile.json> <port>
   server admin <config.json> <access-profile.json> <web-root>
   server bake-capture-navigation <collision-index.json> <output.nav> <scene-group>
@@ -187,6 +189,17 @@ fn main() -> ExitCode {
                 Path::new(&output),
             ))
         }
+        "verify-save" => {
+            let Some(archive) = args.next() else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            if args.next().is_some() {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+            run(verify_save(Path::new(&archive)))
+        }
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -202,6 +215,12 @@ fn run(result: Result<(), impl std::fmt::Display>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn verify_save(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let summary = astracraft_original_server::save_archive::verify_path(path)?;
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
 }
 
 /// Bake one capture venue's collision mesh into the compact shared route
@@ -268,7 +287,6 @@ fn probe_capture_routes(
         .load(root, group)?
         .ok_or_else(|| format!("{} collision bundle is missing", map.bundle))?;
     let navigation = CaptureNavigation::read(&std::fs::read(navigation_path)?)?;
-    let tower = map.tower;
     println!(
         "capture route probe: scene={} bundle={} cells={} nodes={}",
         map.scene,
@@ -280,16 +298,21 @@ fn probe_capture_routes(
     let mut missing = 0u32;
     let mut cycles = 0u32;
     for side in [-1.0f32, 1.0] {
-        for lane in [-50.0f32, 0.0, 50.0] {
-            let x = tower[0] + lane;
-            let z = tower[2] + 75.0 * side;
-            let Some(ground) = geometry.ground_under([x, tower[1] + 100.0, z]) else {
-                println!("spawn ({x:.0},{z:.0}) -> no collision surface");
+        for lane in 0..map.team_spawns(side > 0.0).len() {
+            // Resolve each start through the same per-scene table and upward
+            // surface query the room uses for its spawn pose.
+            let authored = map.team_spawns(side > 0.0)[lane];
+            let Some((pose, _)) = map.spawn_pose(side > 0.0, lane, Some(&geometry)) else {
+                println!(
+                    "spawn ({:.0},{:.0}) -> no collision surface",
+                    authored[0], authored[2]
+                );
                 missing += 3;
                 continue;
             };
-            // Same pose the room's capture_ground_spawn builds.
-            let from = [x, ground + clearance, z];
+            let [x, y, z] = pose;
+            let ground = y - clearance;
+            let from = pose;
             for (name, goal) in [
                 ("tower", CaptureGoal::Tower),
                 ("kit-left", CaptureGoal::RepairKit(0)),

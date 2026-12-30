@@ -3,11 +3,14 @@
 //! Native player auto guns report their own contacts in Game3049.  The
 //! `weapon_big_auto_gun` on a projection is excluded from that local firing
 //! loop, so this path uses the room's existing tank/triangle sweep and hit
-//! settlement.  Game373 addresses the projection for visual playback, while
+//! settlement. The projection emits the two observed Game1038 actions while
 //! damage and match credit belong to the player who placed it.
 
 #[path = "identity_lobby_play.rs"]
 mod lobby_play;
+
+#[path = "identity_projection_motion.rs"]
+mod motion;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -16,42 +19,147 @@ use super::{IdentityCore, IdentityError, modes, unix_millis};
 use crate::arena::combat::{self, EquipmentControl};
 use crate::arena::{ArenaRoom, Participation, RoomId};
 use crate::arena_skills::{PlacedItem, PlacedKind};
-use crate::munitions::SceneSweep;
 use crate::munitions_scene::MunitionScene;
 use crate::trial_messages::BlueprintBlock;
 
 /// `info_skill_const.BIG_AUTO_GUN_SHOOT_INTERVAL`, in seconds.
 const SHOT_INTERVAL: Duration = Duration::from_millis(500);
+/// Recovered deployment rule from maintenance notices 3169 and 3170.
+const DEPLOYMENT_TIME: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 pub(super) struct ProjectionSchedule {
-    last_shot: BTreeMap<(RoomId, u64), Instant>,
+    guns: BTreeMap<(RoomId, u64), ProjectionGun>,
     lobby_play: lobby_play::LobbyPlaySchedule,
 }
 
+struct ProjectionGun {
+    motion: motion::Motion,
+    block: BlueprintBlock,
+    spawn: Vec<Vec<u8>>,
+    target: Option<u64>,
+    last_shot: Option<Instant>,
+    barrel: u32,
+}
+
 impl ProjectionSchedule {
+    pub(super) fn bind(&mut self, room: RoomId, item: &PlacedItem, block: BlueprintBlock, spawn: Vec<Vec<u8>>, frame: u32) {
+        self.guns.insert((room, item.guid), ProjectionGun {
+            motion: motion::Motion::new(item, frame),
+            block, spawn, target: None, last_shot: None, barrel: 0,
+        });
+    }
+
+    /// Preserve the live Game1000 block IDs on late entry. Re-instantiating
+    /// the blueprint would make the next Game1038 refer to an unknown gun.
+    pub(super) fn snapshot(
+        &self, room_id: RoomId, room: &ArenaRoom, item: &PlacedItem, viewer: u64,
+    ) -> Vec<Vec<u8>> {
+        let gun = &self.guns[&(room_id, item.guid)];
+        let team = |id| room.combat_teams.get(&id).copied().filter(|id| *id != 0);
+        let hostile = viewer != item.owner
+            && !team(viewer).zip(team(item.owner)).is_some_and(|(a, b)| a == b);
+        let mut frames = gun.spawn.clone();
+        frames.insert(1, crate::arena_messages::sync_hostile_summon(item.guid, hostile));
+        let pose = gun.motion.pose();
+        crate::arena_messages::set_projection_pose(&mut frames[0], &pose);
+        frames.push(crate::arena_messages::physics_full(item.guid, &pose));
+        if item.hp < item.max_hp && let Some(hash) = item.block_hash {
+            frames.push(crate::arena_messages::combat_hp(item.guid, hash, item.hp.round() as u16));
+        }
+        if let Some(target) = gun.target
+            && room.target_block_center(target, combat::grid_position_key([0; 3])).is_some()
+        {
+            frames.push(crate::arena_bot_runtime::track(item.guid, Some(target)));
+        }
+        frames
+    }
+
     pub(crate) fn discard_room(&mut self, room_id: RoomId) {
-        self.last_shot.retain(|key, _| key.0 != room_id);
+        self.guns.retain(|key, _| key.0 != room_id);
     }
 
     fn retain(&mut self, live: &BTreeSet<(RoomId, u64)>) {
-        self.last_shot.retain(|key, _| live.contains(key));
-    }
-
-    fn ready(&self, room: RoomId, guid: u64, now: Instant) -> bool {
-        self.last_shot
-            .get(&(room, guid))
-            .is_none_or(|last| now.duration_since(*last) >= SHOT_INTERVAL)
-    }
-
-    fn fired(&mut self, room: RoomId, guid: u64, now: Instant) {
-        self.last_shot.insert((room, guid), now);
+        self.guns.retain(|key, _| live.contains(key));
     }
 }
 
-/// The native targeting policy is not present in the saved official trace.
-/// Select the nearest visible eligible block through the shared room sweep;
-/// neither distance nor a client claim is itself a collision.
+impl ProjectionGun {
+    fn retarget(&mut self, turret: u64, target: u64) -> Option<Vec<u8>> {
+        (self.target.replace(target) != Some(target))
+            .then(|| crate::arena_bot_runtime::track(turret, Some(target)))
+    }
+
+    fn ready(&self, turret: &PlacedItem, now: Instant) -> bool {
+        match self.last_shot {
+            None => now >= turret.created + DEPLOYMENT_TIME,
+            Some(last) => now >= last + SHOT_INTERVAL,
+        }
+    }
+
+    fn fire(
+        &mut self,
+        now: Instant,
+        turret: &PlacedItem,
+        weapon: &combat::EquippedWeapon,
+        target: u64,
+        target_block: u64,
+        hit_pos: [f32; 3],
+    ) -> Result<[Vec<u8>; 2], IdentityError> {
+        use combat::raycast::{pack, session, vector};
+        let actions = weapon.config.start_action.as_array().ok_or(IdentityError::Protocol)?;
+        let ray = actions.first().and_then(|v| v.as_str())
+            .filter(|name| name.starts_with("raycast_emit_")).ok_or(IdentityError::Protocol)?;
+        let update = actions.iter().filter_map(|v| v.as_str())
+            .find(|name| *name == "big_auto_gun_update_target").ok_or(IdentityError::Protocol)?;
+        let grid = <[i16; 3]>::try_from(self.block.position.as_slice())
+            .map_err(|_| IdentityError::Protocol)?;
+        let args = pack(vec![
+            ("skill_id".into(), crate::world::next_entity_guid().into()),
+            ("hit_pos".into(), vector(hit_pos)),
+            ("block_type".into(), self.block.block_type.into()),
+            ("barrel_idx".into(), self.barrel.into()),
+            ("target_block_id".into(), target_block.into()),
+            ("target_guid_for_auto_gun".into(), target.into()),
+            ("pos".into(), vector(turret.pos)),
+            ("button_aggregate".into(), false.into()),
+            ("is_robot_skill".into(), true.into()),
+            ("weapon_type".into(), weapon.weapon_type_id.into()),
+            ("shoot_dir".into(), rmpv::Value::Nil),
+            ("weapon_hash".into(), combat::grid_position_key(grid).into()),
+            ("weapon_pos".into(), vector(turret.pos)),
+            ("skin_type".into(), 0.into()),
+        ]);
+        let serial = session();
+        let frame = |name: &str, data| {
+            crate::arena_messages::combat_action(&combat::ActionRecord {
+                action_type: name.as_bytes().to_vec(),
+                attacker: turret.guid,
+                block_guid: self.block.id,
+                emit_guid: 0,
+                target: 0,
+                session: serial,
+                extra_args: args.clone(),
+                data,
+            }).map_err(|_| IdentityError::Protocol)
+        };
+        let frames = [
+            frame(ray, pack(vec![("barrel_idx".into(), self.barrel.into())]))?,
+            frame(update, pack(Vec::new()))?,
+        ];
+        let count = if weapon.config.skill_type.as_deref() == Some("skill_big_auto_gun_4_barrel") {
+            4
+        } else {
+            2
+        };
+        self.barrel = (self.barrel + 1) % count;
+        self.last_shot = Some(now);
+        Ok(frames)
+    }
+}
+
+/// The recorded 1061 targets the core even with closer side modules.
+/// Preserve cover and collision checks independently of that preference.
 fn contact(
     room: &mut ArenaRoom,
     mode: Option<&modes::ModeMatch>,
@@ -64,8 +172,8 @@ fn contact(
             .or_else(|| room.combat_teams.get(&guid).copied())
     };
     let permitted = |guid: u64| {
-        let duel = (placed.owner.min(guid), placed.owner.max(guid));
         guid != placed.owner
+            && room.hostile_action_allowed(placed.owner, guid)
             && mode
                 .and_then(|entry| entry.participant_alive(guid))
                 .unwrap_or(true)
@@ -78,61 +186,33 @@ fn contact(
             && !team(placed.owner)
                 .zip(team(guid))
                 .is_some_and(|(a, b)| a == b)
-            && (!room.is_creative() || room.creative_duels.contains(&duel))
     };
     let mut tanks = crate::arena::volley::munition_tanks(room);
     tanks.retain(|tank| {
-        tank.player == placed.owner
-            || !team(placed.owner)
+        tank.player != placed.owner
+            && !team(placed.owner)
                 .zip(team(tank.player))
                 .is_some_and(|(a, b)| a == b)
     });
-    let mut candidates = Vec::new();
-    for tank in &tanks {
-        if !permitted(tank.player) {
-            continue;
-        }
-        for block in &tank.blocks {
-            let distance2: f32 = (0..3)
-                .map(|axis| (block.center[axis] - placed.pos[axis]).powi(2))
-                .sum();
-            if distance2.is_finite() && distance2 > 0.0 && distance2 <= range * range {
-                candidates.push((distance2, tank.player, block.center));
-            }
-        }
-    }
-    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if candidates.is_empty() {
+    let now = Instant::now();
+    let eligible: BTreeSet<_> = tanks.iter().map(|tank| tank.player)
+        .filter(|&guid| permitted(guid)
+            && super::bot_targetable_at(room, guid, now)
+            && !room.is_revive_protected(guid)
+            && !room.has_spec_perm(guid, crate::combat_status::COMBAT_SPEC_IMMUTE))
+        .collect();
+    if eligible.is_empty() {
         return None;
     }
-
-    let mesh = room.munitions.ensure_mesh(geometry)?;
-    let mut scene = MunitionScene::from_shared(mesh);
-    scene.set_tanks(tanks);
-    scene.ignore_player(Some(placed.owner));
-    let bounds = scene.bounds()?;
-    if !bounds.contains(placed.pos) {
-        return None;
-    }
-    for (_, aimed_tank, point) in candidates {
-        if !bounds.contains(point) {
-            continue;
-        }
-        let Some(hit) = scene.sweep(placed.pos, point) else {
-            continue;
-        };
-        let Some(target) = hit.target else {
-            continue;
-        };
-        if target.player == aimed_tank {
-            return Some((target.player, u32::try_from(target.block).ok()?));
-        }
-    }
-    None
+    let terrain = MunitionScene::from_shared(room.munitions.ensure_mesh(geometry)?);
+    crate::arena::volley::projectile_scene::projection_contact(
+        room, geometry, &terrain, &tanks, placed.pos, range, &eligible,
+    )
 }
 
 impl IdentityCore {
     pub(super) fn tick_projection_combat(&mut self, now: Instant) -> Result<(), IdentityError> {
+        self.tick_projection_motion(now)?;
         let projections: Vec<_> = self
             .skill_placements
             .iter()
@@ -150,7 +230,10 @@ impl IdentityCore {
         self.projection_schedule.retain(&live);
 
         for (room_id, placed) in projections {
-            if !self.projection_schedule.ready(room_id, placed.guid, now)
+            let Some(gun) = self.projection_schedule.guns.get_mut(&(room_id, placed.guid)) else {
+                continue;
+            };
+            if !gun.ready(&placed, now)
                 || self
                     .mode_matches
                     .get(&room_id)
@@ -163,13 +246,7 @@ impl IdentityCore {
             {
                 continue;
             }
-            let PlacedKind::Projection { tank_type } = placed.kind else {
-                continue;
-            };
-            let Some(plan) = crate::world::recovered_tank_blueprint(tank_type) else {
-                continue;
-            };
-            let (weapon_type, is_shield, outcome, target, block_hash, recipients) = {
+            let (weapon_type, performance, outcome, recipients, target) = {
                 let Some(room) = self.rooms.get_mut(room_id) else {
                     continue;
                 };
@@ -200,22 +277,9 @@ impl IdentityCore {
                     continue;
                 }
                 let garage = crate::blueprints::garage_mode(owner.plan.id);
-                let weapon = plan.plan.iter().find_map(|static_block| {
-                    let block = BlueprintBlock {
-                        id: 0,
-                        block_type: static_block.block_type,
-                        rotation: static_block.rotation,
-                        position: static_block.position.clone(),
-                    };
-                    let weapon = self.config.combat.weapon(
-                        garage,
-                        &block,
-                        EquipmentControl::AutonomousRobot,
-                    )?;
-                    (weapon.config.weapon_component.as_deref() == Some("weapon_big_auto_gun"))
-                        .then_some(weapon)
-                });
-                let Some(weapon) = weapon else {
+                let Some(weapon) = self.config.combat.weapon(
+                    garage, &gun.block, EquipmentControl::AutonomousRobot,
+                ).filter(|weapon| weapon.config.weapon_component.as_deref() == Some("weapon_big_auto_gun")) else {
                     continue;
                 };
                 let Some(range) = weapon.config.max_distance.filter(|value| *value > 0.0) else {
@@ -252,27 +316,18 @@ impl IdentityCore {
                 let ticket = room.members.iter().find_map(|(ticket, member)| {
                     (member.player.id.get() as u64 == target).then_some(*ticket)
                 });
-                let outcome = match ticket {
-                    Some(ticket) => room.resolve_member_hit(
-                        ticket,
-                        block_hash,
-                        damage,
-                        &action,
-                        placed.owner,
-                        placed.pos,
-                        !rules_running,
-                        &self.config.combat,
-                    ),
-                    None => room.resolve_bot_hit_from(
-                        placed.owner,
-                        target,
-                        block_hash,
-                        damage,
-                        &action,
-                        !rules_running,
-                        &self.config.combat,
-                    ),
+                // Resolve the native block id before a lethal hit removes it.
+                let health = match ticket {
+                    Some(key) => room.members.get(&key).map(|member| &member.health),
+                    None => room.bots.health(target),
                 };
+                let Some(target_block) = health.and_then(|blocks| blocks.get(&block_hash))
+                    .map(|block| block.block_guid) else { continue };
+                let Some(hit_pos) = room.target_block_center(target, block_hash) else { continue };
+                let outcome = room.resolve_physical_hit(
+                    ticket, combat::hitscan::HitTarget { target, block_hash }, damage,
+                    &action, placed.owner, placed.pos, !rules_running, &self.config.combat,
+                );
                 let Some(outcome) = outcome else {
                     continue;
                 };
@@ -286,22 +341,18 @@ impl IdentityCore {
                     .collect::<Vec<_>>();
                 (
                     weapon.weapon_type_id,
-                    outcome.shield.is_some(),
+                    gun.fire(now, &placed, &weapon, target, target_block, hit_pos)?,
                     outcome,
-                    target,
-                    block_hash,
                     recipients,
+                    target,
                 )
             };
-            self.projection_schedule.fired(room_id, placed.guid, now);
-            let performance = crate::arena_messages::auto_gun_performance(
-                placed.guid,
-                target,
-                u64::from(block_hash),
-                is_shield,
-            );
-            for ticket in recipients {
-                self.deliver(ticket, vec![performance.clone()])?;
+            let [ray, update] = performance;
+            let track = gun.retarget(placed.guid, target);
+            for &ticket in &recipients {
+                let mut launch: Vec<_> = track.iter().cloned().collect();
+                launch.push(ray.clone());
+                self.deliver(ticket, launch)?;
             }
             let tick = self.room_hit_tick(
                 room_id,
@@ -310,8 +361,13 @@ impl IdentityCore {
                 unix_millis()? as f64 / 1000.0,
             )?;
             self.apply_arena_tick(room_id, None, tick)?;
+            for ticket in recipients {
+                self.deliver(ticket, vec![update.clone()])?;
+            }
         }
         self.tick_lobby_play(now)?;
         Ok(())
     }
 }
+
+

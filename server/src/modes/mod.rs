@@ -227,7 +227,12 @@ impl ModeMatch {
     }
 
     pub fn is_started(&self) -> bool {
-        self.phase() != ArenaPhase::Prepare || self.capture.is_some()
+        self.phase() != ArenaPhase::Prepare
+            || self.capture.is_some()
+            || self
+                .family
+                .as_ref()
+                .is_some_and(|family| family.has_started())
     }
 
     pub fn football_ball(&self) -> Option<football::FootballBallSnapshot> {
@@ -256,6 +261,18 @@ impl ModeMatch {
 
     pub fn is_preparing_capture(&self) -> bool {
         self.phase == ArenaPhase::Prepare && self.capture.is_some()
+    }
+
+    pub fn configure_race(&mut self, setup: race::RaceSetup) {
+        if let Some(family) = self.family.as_mut() {
+            family.configure_race(setup);
+        }
+    }
+
+    pub fn weapons_allowed(&self) -> bool {
+        self.family
+            .as_ref()
+            .is_none_or(|family| family.weapons_allowed())
     }
 
     pub fn capture_prepare_deadline(&self) -> Option<f64> {

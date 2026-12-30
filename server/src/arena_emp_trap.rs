@@ -1,12 +1,12 @@
 //! 3404010 projectile flight and direct-impact effects for the private server.
 //!
-//! The recovered emitter supplies speed 200, sphere size 7, lifetime 1.5 s
-//! and an effect-time field of 0.75 s. Scene units, a first-0.75-second force
-//! window, a one-frame forward force and timeout without a persistent area
-//! are private choices. The overlap and effect-area radii and native force
-//! direction are not recovered. No minelayer arming or proximity state is
-//! inferred here. The separate venture module handles physical 5005010;
-//! 5015011 is a different physical block and is not dispatched here.
+//! The recovered emitter supplies force 200, sphere size 7, range 500 cells,
+//! lifetime 1.5 s and an effect-time field of 0.75 s. `component_weapon`
+//! inherits the base `_bullet_shoot`, which converts action force and range to
+//! 2000 scene units/s and 5000 units. The trap rows have no `inertia_scale`,
+//! so host inertia is zero. The 340401004 effect and upward force belong to
+//! the mature ball. The expired emitter leaves a separately owned area. The
+//! venture module handles both blocks using weapon 5005010.
 //!
 //! The existing munition engine advances fixed-step flight. Sphere casts use
 //! the existing Parry 0.31.1 dependency, Apache-2.0:
@@ -26,6 +26,7 @@ use super::{
     skill_emitter::SkillEmitter,
 };
 use crate::arena::{ArenaMember, ArenaRoom};
+use crate::arena::volley::grenade::CombatCell;
 use crate::arena_geometry::ArenaGeometry;
 use crate::arena_infinite::{ArenaFrame, ArenaPhase};
 use crate::arena_messages;
@@ -36,10 +37,16 @@ use crate::munitions::{
 use crate::munitions_scene::{TankColliders, vehicle_local_vector};
 use crate::trial_messages::BlueprintBlock;
 
+// 3404010 in decoded-public-search: vx/vy/vz each retain 0.9 per 30 Hz step.
+const EMP_DRAG: f32 = 3.0;
+
 #[path = "arena_emp_trap_venture.rs"]
 pub(crate) mod venture;
 
-const WEAPON: u32 = 3_404_010;
+#[path = "arena_energy_area.rs"]
+pub(crate) mod area;
+
+pub(crate) const WEAPON: u32 = 3_404_010;
 const DAMAGE_ACTION: &[u8] = b"damage_3404010_1";
 
 pub(crate) fn manages(block_type: u32, weapon_type: u32) -> bool {
@@ -100,6 +107,8 @@ pub(crate) struct EmpProjectile {
     force: f32,
     effect_time: f32,
     remaining: Duration,
+    pub(crate) bounced: bool,
+    steps: u32,
     pub(crate) last_tick: Instant,
     finished: bool,
 }
@@ -114,23 +123,42 @@ pub(crate) fn prepare(
     request: &CombatRequest,
     team: u32,
     now: Instant,
-) -> Result<(EmpProjectile, [Vec<u8>; 2]), EmpLaunchError> {
+) -> Result<(EmpProjectile, super::skill_emitter::AmmoLaunch), EmpLaunchError> {
     if !manages(block.block_type, weapon.weapon_type_id)
         || weapon.config.skill_type.as_deref() != Some("skill_emp_trap")
     {
         return Err(EmpLaunchError::Unsupported);
     }
+    let (emitter, frames) = SkillEmitter::prepare_ammunition(catalog, member, block, weapon, request)
+        .ok_or(EmpLaunchError::InvalidEmitter)?;
+    let projectile = EmpProjectile::from_emitter(
+        catalog,
+        block.id,
+        block.block_type,
+        weapon,
+        emitter,
+        team,
+        now,
+    )?;
+    Ok((projectile, frames))
+}
+
+fn projectile_parts(
+    catalog: &CombatCatalog,
+    weapon: &EquippedWeapon,
+) -> Result<(f32, f32, f32, f32, f32, f32), EmpLaunchError> {
     let profile = catalog
         .attack_emitter(&weapon.config)
         .ok_or(EmpLaunchError::MissingEmitterFields)?;
     if profile.geom_type != Some(0) {
         return Err(EmpLaunchError::MissingEmitterFields);
     }
-    let speed = weapon
-        .config
-        .muzzle_velocity
+    let speed = profile
+        .force
+        .or(weapon.config.muzzle_velocity)
         .filter(|v| v.is_finite() && *v > 0.0)
-        .ok_or(EmpLaunchError::MissingEmitterFields)?;
+        .ok_or(EmpLaunchError::MissingEmitterFields)?
+        * crate::arena::volley::BLOCK_SIZE;
     let radius = profile
         .blast_radius
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -143,7 +171,8 @@ pub(crate) fn prepare(
         .max_range
         .or(weapon.config.max_distance)
         .filter(|v| v.is_finite() && *v > 0.0)
-        .ok_or(EmpLaunchError::MissingEmitterFields)?;
+        .ok_or(EmpLaunchError::MissingEmitterFields)?
+        * crate::arena::volley::BLOCK_SIZE;
     let action = catalog
         .actions
         .get("emit_3404010")
@@ -162,33 +191,58 @@ pub(crate) fn prepare(
         .map(|v| v as f32)
         .filter(|v| v.is_finite() && *v > 0.0)
         .ok_or(EmpLaunchError::MissingEmitterFields)?;
-    let (emitter, frames) = SkillEmitter::prepare(catalog, member, block, weapon, request)
-        .ok_or(EmpLaunchError::InvalidEmitter)?;
-    let origin = emitter.pose.pos;
-    let mut engine = MunitionEngine::new(crate::arena::BOT_TICK_SECONDS)?;
-    let spec = MunitionSpec {
-        kind: MunitionKind::LineProjectile,
-        speed,
-        max_range,
-        // Lifetime is clamped by the wrapper so the last segment can reach
-        // the 1.5 s deadline. Friendly bodies still physically block flight.
-        friendly_fire: true,
-        ..MunitionSpec::NONE
-    };
-    let (id, _) = engine.fire(
-        MunitionOrigin {
-            owner: emitter.owner,
-            team,
-            weapon: u64::from(weapon.weapon_type_id),
-            block: block.id,
-        },
-        spec,
-        origin,
-        emitter.direction,
-        None,
-    )?;
-    Ok((
-        EmpProjectile {
+    Ok((speed, radius, lifetime, max_range, effect_time, force))
+}
+
+impl EmpProjectile {
+    pub(crate) fn growth(&self) -> f32 {
+        (self.steps as f32 * crate::arena::BOT_TICK_SECONDS / self.effect_time).min(1.0)
+    }
+
+    /// Build the ordinary EMP body from an already validated player or robot
+    /// emitter. The recovered action supplies speed, radius, lifetime, range,
+    /// effect window and force; cadence and replay remain caller-owned.
+    pub(crate) fn from_emitter(
+        catalog: &CombatCatalog,
+        block_id: u64,
+        block_type: u32,
+        weapon: &EquippedWeapon,
+        emitter: SkillEmitter,
+        team: u32,
+        now: Instant,
+    ) -> Result<EmpProjectile, EmpLaunchError> {
+        if !manages(block_type, weapon.weapon_type_id)
+            || weapon.config.skill_type.as_deref() != Some("skill_emp_trap")
+        {
+            return Err(EmpLaunchError::Unsupported);
+        }
+        let (speed, radius, lifetime, max_range, effect_time, force) =
+            projectile_parts(catalog, weapon)?;
+        let origin = emitter.pose.pos;
+        let mut engine = MunitionEngine::new(crate::arena::BOT_TICK_SECONDS)?;
+        let spec = MunitionSpec {
+            kind: MunitionKind::LineProjectile,
+            speed,
+            drag: EMP_DRAG,
+            max_range,
+            // Lifetime is clamped by the wrapper so the last segment can reach
+            // the 1.5 s deadline. Friendly bodies still physically block flight.
+            friendly_fire: true,
+            ..MunitionSpec::NONE
+        };
+        let (id, _) = engine.fire(
+            MunitionOrigin {
+                owner: emitter.owner,
+                team,
+                weapon: u64::from(weapon.weapon_type_id),
+                block: block_id,
+            },
+            spec,
+            origin,
+            emitter.direction,
+            None,
+        )?;
+        Ok(EmpProjectile {
             emitter,
             engine,
             id,
@@ -198,17 +252,21 @@ pub(crate) fn prepare(
             force,
             effect_time,
             remaining: Duration::from_secs_f32(lifetime),
+            bounced: false,
+            steps: 0,
             last_tick: now,
             finished: false,
-        },
-        frames,
-    ))
+        })
+    }
 }
 
 /// The engine asks for one segment at a time. The known spherical emitter
 /// geometry is swept against the room mesh and existing vehicle-cell boxes.
-/// Building-block colliders are not included by this adapter.
+/// Ordinary balls also stop on live combat placements, unlike terrain bounces.
 struct EmpSweep<'a> {
+    cells: &'a [CombatCell],
+    persistent: bool,
+    touched: Cell<bool>,
     geometry: &'a ArenaGeometry,
     tanks: &'a [TankColliders],
     owner: u64,
@@ -217,6 +275,14 @@ struct EmpSweep<'a> {
 }
 
 impl SceneSweep for EmpSweep<'_> {
+    fn line_restitution(&self) -> Option<f32> {
+        if !self.persistent {
+            return None;
+        }
+        self.touched.set(true);
+        Some(0.4)
+    }
+
     fn sweep(&self, from: Vec3, to: Vec3) -> Option<SweepHit> {
         let delta: Vec3 = std::array::from_fn(|i| to[i] - from[i]);
         let distance = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -230,9 +296,9 @@ impl SceneSweep for EmpSweep<'_> {
             self.issue.set(Some(EmpFlightIssue::UnknownScene));
             return None;
         };
-        let Some(scene_distance) =
+        let Some((scene_distance, normal)) =
             self.geometry
-                .sphere_cast_distance(from, direction, allowed, self.radius)
+                .sphere_cast_contact(from, direction, allowed, self.radius)
         else {
             self.issue.set(Some(EmpFlightIssue::UnknownScene));
             return None;
@@ -247,6 +313,35 @@ impl SceneSweep for EmpSweep<'_> {
             f64::from(direction[2]),
         );
         let ball = Ball::new(f64::from(self.radius));
+        for cell in self.cells {
+            let limit = best.map_or(allowed, |(at, _)| at);
+            if (cell.pose.translation - projectile_pose.translation).length()
+                > cell.bound + f64::from(limit + self.radius)
+            {
+                continue;
+            }
+            let result = cast_shapes(
+                &cell.pose, Vector::ZERO, cell.shape, &projectile_pose, velocity, &ball,
+                ShapeCastOptions {
+                    max_time_of_impact: f64::from(limit),
+                    stop_at_penetration: true,
+                    ..ShapeCastOptions::default()
+                },
+            );
+            match result {
+                Ok(None) => {}
+                Ok(Some(hit)) if hit.time_of_impact.is_finite() => {
+                    // A placement is itself the target entity, with no tank block hash.
+                    best = Some((hit.time_of_impact as f32, Some(SweepTarget {
+                        player: cell.guid, team: 0, block: 0,
+                    })));
+                }
+                _ => {
+                    self.issue.set(Some(EmpFlightIssue::CollisionQuery));
+                    return None;
+                }
+            }
+        }
         for tank in self.tanks.iter().filter(|tank| tank.player != self.owner) {
             let [x, y, z, w] = tank.rotation.map(f64::from);
             let length = (x * x + y * y + z * z + w * w).sqrt();
@@ -310,9 +405,7 @@ impl SceneSweep for EmpSweep<'_> {
         best.map(|(distance, target)| SweepHit {
             distance,
             point: std::array::from_fn(|i| from[i] + direction[i] * distance),
-            // MunitionEngine carries this field but 3404010 does not consume
-            // it. The actual force direction is not recovered.
-            normal: direction.map(|v| -v),
+            normal: if target.is_none() { normal } else { direction.map(|v| -v) },
             target,
         })
     }
@@ -327,13 +420,13 @@ impl SceneSweep for EmpSweep<'_> {
 }
 
 impl EmpProjectile {
-    /// Use the same current room-tank snapshot and arena geometry as the room
-    /// tick. A terminal result is returned once; unknown collision data fails
-    /// explicitly rather than treating it as a clear path.
-    pub(crate) fn advance(
+
+
+    pub(crate) fn advance_scene(
         &mut self,
         geometry: &ArenaGeometry,
         tanks: &[TankColliders],
+        cells: &[CombatCell],
         now: Instant,
     ) -> Result<EmpTick, EmpFlightIssue> {
         if self.finished {
@@ -346,17 +439,44 @@ impl EmpProjectile {
         let Some(elapsed) = now.checked_duration_since(self.last_tick) else {
             return Err(EmpFlightIssue::NonMonotonicTime);
         };
-        self.last_tick = now;
-        let elapsed = elapsed.min(self.remaining);
-        self.remaining = self.remaining.saturating_sub(elapsed);
         let scene = EmpSweep {
+            cells,
+            persistent: self.emitter.weapon_type == WEAPON,
+            touched: Cell::new(false),
             geometry,
             tanks,
             owner: self.emitter.owner,
             radius: self.radius,
             issue: Cell::new(None),
         };
-        let events = self.engine.advance(elapsed.as_secs_f32(), &scene);
+        let events = if scene.persistent {
+            // A late room tick can cross both the first wall and the original
+            // flight deadline. Re-evaluate the deadline at each physics step.
+            let step = Duration::from_nanos(1_000_000_000 / u64::from(crate::arena::SCENE_PHYSICS_HZ));
+            let mut events = Vec::new();
+            while self.last_tick + step <= now {
+                self.last_tick += step;
+                self.steps += 1;
+                self.remaining = self.remaining.saturating_sub(step);
+                events = self.engine.step(&scene);
+                if scene.touched.get() && !self.bounced {
+                    self.bounced = true;
+                    self.remaining = Duration::from_secs(3);
+                }
+                if self.remaining < step {
+                    self.remaining = Duration::ZERO;
+                }
+                if self.remaining.is_zero() || !events.is_empty() || scene.issue.get().is_some() {
+                    break;
+                }
+            }
+            events
+        } else {
+            self.last_tick = now;
+            let elapsed = elapsed.min(self.remaining);
+            self.remaining = self.remaining.saturating_sub(elapsed);
+            self.engine.advance(elapsed.as_secs_f32(), &scene)
+        };
         if let Some(issue) = scene.issue.get() {
             self.finished = true;
             return Err(issue);
@@ -369,10 +489,17 @@ impl EmpProjectile {
                         .map(|i| (point[i] - self.origin[i]).powi(2))
                         .sum::<f32>()
                         .sqrt();
+                    // The three venture bolts share this resolver but their
+                    // emitter has no measured drag. Keep their straight flight.
+                    let in_effect_window = if self.emitter.weapon_type == WEAPON {
+                        self.steps as f32 * crate::arena::BOT_TICK_SECONDS >= self.effect_time
+                    } else {
+                        travelled <= self.speed * self.effect_time
+                    };
                     Some(EmpEnd::Collision {
                         position: point,
                         target,
-                        in_effect_window: travelled / self.speed <= self.effect_time,
+                        in_effect_window,
                     })
                 }
                 MunitionEvent::OutOfRange { point, reason, .. } => Some(EmpEnd::OutOfRange {
@@ -418,20 +545,17 @@ impl EmpProjectile {
 
 #[derive(Debug)]
 pub(crate) enum EmpEffectError {
-    InvalidTargetRotation(u64),
-    ForceIdsExhausted,
-    RobotForceRejected(u64),
     Frame(crate::fields::FieldError),
 }
 
 pub(crate) struct EmpEffects {
     pub(crate) frames: Vec<ArenaFrame>,
-    pub(crate) hit: Option<CombatHit>,
+    pub(crate) hits: Vec<CombatHit>,
 }
 
 impl EmpProjectile {
     /// A collision may emit a target-only force and an existing damage route.
-    /// Expiry and range exits do not create a guessed field or mine.
+    /// The room handles expiry separately from physical impacts.
     pub(crate) fn impact(
         &self,
         room: &mut ArenaRoom,
@@ -447,15 +571,22 @@ impl EmpProjectile {
         else {
             return Ok(EmpEffects {
                 frames: Vec::new(),
-                hit: None,
+                hits: Vec::new(),
             });
         };
-        let mut frames = vec![self.impact_frame(position, target, in_effect_window)?];
+        let frames = vec![self.impact_frame(position, target, in_effect_window)?];
         let Some(target) = target else {
-            return Ok(EmpEffects { frames, hit: None });
+            return Ok(EmpEffects { frames, hits: Vec::new() });
         };
+        if self.emitter.weapon_type == WEAPON && target.block == 0 {
+            let mut effects = EmpEffects { frames, hits: Vec::new() };
+            let scale = 1.0 + 2.0 * self.growth();
+            area::overlap(room, catalog, &mut effects, self.emitter.owner, position, None,
+                if in_effect_window { self.force } else { 0.0 }, scale, now)?;
+            return Ok(effects);
+        }
         let Ok(hash) = u32::try_from(target.block) else {
-            return Ok(EmpEffects { frames, hit: None });
+            return Ok(EmpEffects { frames, hits: Vec::new() });
         };
         let member = room
             .members
@@ -463,21 +594,19 @@ impl EmpProjectile {
             .find(|(_, member)| member.player.id.get() as u64 == target.player)
             .map(|(ticket, member)| (*ticket, member.snapshot, member.protected_until));
         let robot = member.is_none();
-        let snapshot = if let Some((_, snapshot, protected)) = member {
+        if let Some((_, _, protected)) = member {
             if protected.is_some_and(|until| now < until) {
-                return Ok(EmpEffects { frames, hit: None });
+                return Ok(EmpEffects { frames, hits: Vec::new() });
             }
-            snapshot
-        } else if let Some(actor) = room.bots.actor(target.player) {
+        } else if room.bots.actor(target.player).is_some() {
             if room.bots.is_protected(target.player) {
-                return Ok(EmpEffects { frames, hit: None });
+                return Ok(EmpEffects { frames, hits: Vec::new() });
             }
-            actor.snapshot()
         } else {
-            return Ok(EmpEffects { frames, hit: None });
+            return Ok(EmpEffects { frames, hits: Vec::new() });
         };
         if !hostile(room, self.emitter.owner, target.player, robot, now) {
-            return Ok(EmpEffects { frames, hit: None });
+            return Ok(EmpEffects { frames, hits: Vec::new() });
         }
         let block_type = if let Some((ticket, _, _)) = member {
             room.members
@@ -491,78 +620,37 @@ impl EmpProjectile {
                 .map(|b| b.block_type)
         };
         let Some(block_type) = block_type else {
-            return Ok(EmpEffects { frames, hit: None });
+            return Ok(EmpEffects { frames, hits: Vec::new() });
         };
-        let shield = super::is_shield_block(block_type) || super::is_ult_shield_block(block_type);
-        if in_effect_window && !shield && self.force > 0.0 {
-            // Private direction: one frame along projectile travel. The table
-            // gives the magnitude but does not determine native dir_y.
-            let world = self.emitter.direction.map(|v| v * self.force);
-            if robot {
-                if !room.bots.queue_magnet_force(target.player, world) {
-                    return Err(EmpEffectError::RobotForceRejected(target.player));
-                }
+        let shield = (super::is_shield_block(block_type) || super::is_ult_shield_block(block_type))
+            && !room.generator_exposed(target.player, hash, block_type);
+        let mut effects = EmpEffects { frames, hits: Vec::new() };
+        if shield {
+            let break_core = !room.infinite.as_ref().is_some_and(|r| r.phase() == ArenaPhase::Running);
+            let action = if self.emitter.weapon_type == venture::WEAPON {
+                venture::SHIELD_ACTION
             } else {
-                let local = vehicle_local_vector(snapshot.rotation, world)
-                    .ok_or(EmpEffectError::InvalidTargetRotation(target.player))?;
-                let id = room.next_force_id;
-                room.next_force_id = id.checked_add(1).ok_or(EmpEffectError::ForceIdsExhausted)?;
-                frames.push(ArenaFrame {
-                    to: Some(target.player),
-                    body: arena_messages::add_server_continuous_force(id, local, [0.0; 3], 0, 1),
-                });
-            }
-        }
-        // A missing HP profile never falls back to drop_impulse or 40 HP.
-        // The recovered shield action still routes its separate 500 value.
-        let venture = self.emitter.weapon_type == venture::WEAPON;
-        let damage = (!venture)
-            .then(|| catalog.weapon_damage(WEAPON).map(|p| p.damage_vs_module))
-            .flatten();
-        let damage_action = if venture {
-            venture::SHIELD_ACTION
-        } else {
-            DAMAGE_ACTION
-        };
-        let hit = if damage.is_some() || shield {
-            let break_core = !room
-                .infinite
-                .as_ref()
-                .is_some_and(|r| r.phase() == ArenaPhase::Running);
-            let outcome = if let Some((ticket, _, _)) = member {
-                room.resolve_member_hit(
-                    ticket,
-                    hash,
-                    damage.unwrap_or(0),
-                    damage_action,
-                    self.emitter.owner,
-                    position,
-                    break_core,
-                    catalog,
-                )
-            } else {
-                room.resolve_bot_hit_from(
-                    self.emitter.owner,
-                    target.player,
-                    hash,
-                    damage.unwrap_or(0),
-                    damage_action,
-                    break_core,
-                    catalog,
-                )
+                DAMAGE_ACTION
             };
-            outcome.map(|outcome| CombatHit {
-                outcome,
-                attacker: self.emitter.owner,
-                weapon_type: self.emitter.weapon_type,
-            })
-        } else {
-            None
-        };
-        if hit.is_some() {
-            room.reveal_after_damage_at(target.player, now);
+            if let Some(outcome) = room.resolve_physical_hit(
+                member.map(|(ticket, _, _)| ticket),
+                super::hitscan::HitTarget { target: target.player, block_hash: hash },
+                0, action, self.emitter.owner, position, break_core, catalog,
+            ) {
+                effects.hits.push(CombatHit {
+                    outcome, attacker: self.emitter.owner, weapon_type: self.emitter.weapon_type,
+                });
+                room.reveal_after_damage_at(target.player, now);
+            }
+        } else if self.emitter.weapon_type == WEAPON {
+            let scale = 1.0 + 2.0 * self.growth();
+            area::overlap(
+                room, catalog, &mut effects, self.emitter.owner, position,
+                Some((target.player, hash)), if in_effect_window { self.force } else { 0.0 },
+                scale, now,
+            )?;
         }
-        Ok(EmpEffects { frames, hit })
+        Ok(effects)
     }
 
     fn impact_frame(
@@ -572,9 +660,11 @@ impl EmpProjectile {
         in_window: bool,
     ) -> Result<ArenaFrame, EmpEffectError> {
         let point = raycast::vector(position);
-        // The recovered SFX needs `dir_y`; this private presentation uses the
-        // reverse flight direction and makes no claim about the native normal.
-        let direction = raycast::vector(self.emitter.direction.map(|v| -v));
+        let direction = raycast::vector(if self.emitter.weapon_type == WEAPON {
+            [0.0, 1.0, 0.0]
+        } else {
+            self.emitter.direction.map(|v| -v)
+        });
         let record = ActionRecord {
             action_type: if in_window && self.emitter.weapon_type == venture::WEAPON {
                 b"sfx_340401042".to_vec()

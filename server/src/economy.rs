@@ -60,6 +60,10 @@ pub fn handle_account_request(
                 &literal,
             )?]));
         }
+        AccountRequest::SetTitle(title_id) => {
+            store.set_title(player, title_id, catalog)?;
+            return Ok(Some(vec![economy_messages::encode_current_title(title_id)]));
+        }
         AccountRequest::UseProfile(type_id) => {
             let item = find(type_id, &profile_kinds)?;
             store.equip_item(player, 0, item, catalog)?;

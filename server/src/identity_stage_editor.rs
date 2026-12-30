@@ -118,6 +118,13 @@ pub(super) fn valid_stage_plan(plan: &BlueprintData, stage: u32) -> bool {
     reached.len() == plan.plan.len()
 }
 
+fn has_armed_starter(stage: u32) -> bool {
+    matches!(
+        stage,
+        1030 | 1050 | 1060 | 1070 | 1090 | 1120 | 1130 | 1140 | 1180 | 1210
+    )
+}
+
 /// The trial catalog stores only block layouts. Resolve native bindings in the
 /// stage garage, not the template's numeric garage, and keep authored groups.
 pub(super) fn bind_trial_controls(
@@ -125,12 +132,28 @@ pub(super) fn bind_trial_controls(
     plan: &mut BlueprintData,
     combat: &crate::arena::combat::CombatCatalog,
 ) {
-    if !matches!(stage, 1030 | 1060 | 1170 | 1220) || !plan.skill_plan.is_empty() {
+    if !plan.skill_plan.is_empty() || !(has_armed_starter(stage) || matches!(stage, 1170 | 1220)) {
         return;
     }
     let mut layout = trial_messages::StaticBlueprintData::from_blueprint(plan);
     layout.id = crate::trial::STAGE_SLOT_BLUEPRINT_ID;
     plan.skill_plan = combat.with_default_skill_plan(&layout).skill_plan;
+    // Three independent guided launches fit the 20 s trial. A shared button
+    // would put all three launchers on the first one's 30 s cooldown.
+    if stage == 1210
+        && let [group] = plan.skill_plan.as_slice()
+        && group.block_positions.len() == 3
+        && plan.plan.iter().filter(|b| b.block_type == 1004060).count() == 3
+    {
+        plan.skill_plan = group.block_positions.iter().zip(0u8..)
+            .map(|(&position, index)| trial_messages::SkillButton {
+                index,
+                key_index: index,
+                block_positions: vec![position],
+                btn_props: Vec::new(),
+            })
+            .collect();
+    }
 }
 
 impl IdentityCore {
@@ -159,8 +182,15 @@ impl IdentityCore {
             return Ok(Vec::new());
         }
         if message_id == 4661 {
-            let editor = trial.finish_intro().map_err(|_| IdentityError::Protocol)?;
-            return Ok(editor.into_iter().map(encoded_response).collect());
+            let Some(editor) = trial.finish_intro().map_err(|_| IdentityError::Protocol)? else {
+                return Ok(Vec::new());
+            };
+            // The opening cinematic can outlive the scene-entry bag sync.
+            // Match the refit path so the first palette uses trial quantities.
+            return Ok(vec![
+                encoded_response(trial_messages::encode_item_sync_bag(&trial.editor_bag())),
+                encoded_response(editor),
+            ]);
         }
         Ok(vec![response(1280, crate::fields::encode_u32(track))?])
     }
@@ -206,7 +236,7 @@ impl IdentityCore {
         let entity = self.store.load(game.player).map_err(IdentityError::Store)?;
         let mut trial = crate::trial::TrialState::new(stage, scene);
         trial.restore_recovered_starter().map_err(|_| IdentityError::Protocol)?;
-        if matches!(stage, 1030 | 1060) {
+        if has_armed_starter(stage) {
             let mut plan = trial.plan();
             bind_trial_controls(stage, &mut plan, &self.config.combat);
             trial.sync_live_plan(plan);

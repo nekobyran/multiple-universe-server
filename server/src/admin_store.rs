@@ -1914,7 +1914,7 @@ fn id_of(value: &Value) -> Option<i64> {
         .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
 }
 
-                                                      /// `{"generated_at":0,"chat_total":0,"online_players":[{"player_id":1,"room_id":2}],
+                                                       /// `{"generated_at":0,"chat_total":0,"online_players":[{"player_id":1,"room_id":2}],
 ///   "rooms":[{"room_id":2,"player_ids":[1]}]}`.
 /// Arrays of bare ids are accepted for both lists.
 pub fn read_live(path: &Path) -> Option<LiveSnapshot> {

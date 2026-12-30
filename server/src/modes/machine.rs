@@ -224,6 +224,14 @@ pub trait ModeStateMachine: Send {
     fn roster(&self) -> &Roster;
     fn join(&mut self, guid: u64) -> u8;
     fn leave(&mut self, guid: u64);
+    /// Complete room configuration before the countdown starts. Families with
+    /// no configurable rules ignore it.
+    fn configure_race(&mut self, _setup: super::race::RaceSetup) {}
+    /// Whether the room's start sequence has already begun. Prepare can be a
+    /// visible countdown for some families, so phase alone cannot answer this.
+    fn has_started(&self) -> bool {
+        self.phase() != ArenaPhase::Prepare
+    }
     fn start(&mut self, now: f64, anchor: [f32; 3]) -> ArenaTick;
     fn rejoin(&mut self, guid: u64, anchor: [f32; 3]) -> ArenaTick;
     fn tick(&mut self, now: f64, participants: &[ParticipantView]) -> ArenaTick;
@@ -258,6 +266,11 @@ pub trait ModeStateMachine: Send {
     /// Builder-family placement event. Other families ignore it.
     fn record_block(&mut self, _guid: u64, _block_id: u64, _now: f64) -> ArenaTick {
         ArenaTick::default()
+    }
+    /// Pure race rooms disable hostile skill, projectile and hit paths. Other
+    /// families retain the existing weapon behavior.
+    fn weapons_allowed(&self) -> bool {
+        true
     }
     fn settle(&mut self, now: f64) -> ArenaTick;
     fn broadcast_frames(&self) -> Vec<ArenaFrame>;

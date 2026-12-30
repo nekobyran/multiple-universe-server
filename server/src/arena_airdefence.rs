@@ -13,11 +13,12 @@
 //! semantics are not established and it is not added to the 0.2 s here.
 //!
 //! The client's 3040 uses `fake_aim_mode=1`, not the animated model socket.
-//! Collision tracking starts at that reported fake socket and uses the actual
-//! report's force direction at private speed 1,000. The original force field
-//! and its observed 10,000-magnitude vector do not establish projectile speed.
-//! The shared engine sweeps a centre line, not the row's size-10 sphere. No
-//! HP, splash radius or interception of other projectiles is inferred.
+//! Collision tracking starts at that reported fake socket. The inherited
+//! `component_weapon._bullet_shoot` converts `emit_3704020.force=1000` and
+//! `max_distance=1000` to 10,000 scene units/s and 10,000 scene units, which
+//! agrees with the observed reported force magnitude. The shared engine sweeps
+//! the recovered type-0 ten-unit collider. No HP, splash radius or interception
+//! of other projectiles is inferred.
 
 use std::time::{Duration, Instant};
 
@@ -35,11 +36,13 @@ use crate::munitions::{
 use crate::trial_messages::BlueprintBlock;
 
 pub(crate) const WEAPON_TYPE: u32 = 3_704_020;
-pub(crate) const LOCK_RANGE: f32 = 1_000.0;
+pub(crate) const LOCK_RANGE: f32 = 10_000.0;
 pub(crate) const MIN_LOCK_TIME: Duration = Duration::from_millis(200);
 pub(crate) const TABLE_DELAY_LOCK_TIME: Duration = Duration::from_millis(1_500);
 pub(crate) const OBSERVED_MEDIAN_SHOT_INTERVAL: Duration = Duration::from_millis(80);
-pub(crate) const PRIVATE_SPEED: f32 = 1_000.0;
+pub(crate) const NATIVE_SPEED: f32 = 10_000.0;
+/// `emit_3704020.geom` is a type-0 body with `size = [10, 0, 0]`.
+pub(crate) const NATIVE_COLLIDER_RADIUS: f32 = 10.0;
 pub(crate) const LIFETIME: Duration = Duration::from_secs(10);
 
 /// A real vehicle snapshot, not a target identity inferred from Game1038.
@@ -261,9 +264,10 @@ pub(crate) fn terminal_actions() -> &'static [&'static str] {
 pub(crate) fn shot_spec() -> MunitionSpec {
     MunitionSpec {
         kind: MunitionKind::LineProjectile,
-        speed: PRIVATE_SPEED,
+        speed: NATIVE_SPEED,
         max_range: LOCK_RANGE,
         lifetime: LIFETIME.as_secs_f32(),
+        collision_radius: NATIVE_COLLIDER_RADIUS,
         // Any vehicle can block a shot. The room independently decides whether
         // the contact is hostile before changing a shield or any other state.
         friendly_fire: true,
@@ -437,7 +441,7 @@ impl AirDefenceFlight {
         Self::new_admitted(origin, position, force, scene)
     }
 
-    fn new_admitted(
+    pub(crate) fn new_admitted(
         origin: MunitionOrigin,
         position: Vec3,
         direction: Vec3,
@@ -493,7 +497,7 @@ impl AirDefenceFlight {
                 });
                 break;
             };
-            let wanted = PRIVATE_SPEED * self.engine.fixed_dt();
+            let wanted = NATIVE_SPEED * self.engine.fixed_dt();
             let Some((scene_distance, exits_scene)) = known_step(
                 KnownBounds {
                     min: bounds.min,

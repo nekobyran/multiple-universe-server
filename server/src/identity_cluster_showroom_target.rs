@@ -13,7 +13,10 @@ use crate::trial_messages::StaticBlueprintData;
 const SOURCE_TANK: u32 = 55_618;
 const SOURCE_BLOCK: u32 = 3_104_021;
 const TARGET_TEMPLATE: u32 = 54_002;
-const PRIVATE_DISTANCE: f32 = 150.0;
+/// Private showroom placement. The native hive launch arcs upward before
+/// steering down, so the old 150-unit ground target was intercepted by the
+/// scene floor. Eighty units keeps the private practice target reachable.
+const PRIVATE_DISTANCE: f32 = 80.0;
 const MAX_LOCK_DISTANCE: f32 = 1_000.0;
 
 #[derive(Clone, Copy)]
@@ -191,7 +194,7 @@ impl IdentityCore {
             let member = &room.members[&owner];
             let occupied = [MovingTankBody {
                 position: member.snapshot.pos,
-                bounds: blueprint_collision_bounds(&member.plan, member.snapshot.rotation),
+                bounds: room.member_collision_bounds(&owner).expect("listed room member"),
             }];
             let Some(pose) = crate::arena::choose_hunt_spawn(
                 Some(geometry),

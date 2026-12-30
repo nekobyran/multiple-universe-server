@@ -1,10 +1,12 @@
 //! Moving phase of the 6010-family minelayer, before a mine is placed.
 //!
-//! The emitter provides speed 70 and lifetimes of 1.5 or 0 seconds. Its aim
-//! distance of 50 is not evidence of a flight-range limit. Actual gravity and
-//! placement points are not recovered. This private server uses the existing
-//! 300-unit scene gravity and the existing engine's zero-lifetime convention
-//! (no automatic expiry). Neither choice claims to reproduce the original.
+//! `emit_6010` supplies force 10 and lifetimes of 1.5 seconds or zero. The
+//! inherited `component_weapon_projectile._bullet_shoot` converts force 10 to
+//! native speed 100 scene units/s. The skill aim distance of 50 cells is a
+//! separate 500-unit targeting value, not a flight-range limit. In the archived
+//! editor session 52 descending intervals match gravity 300 followed by
+//! velocity retention 1 - 0.2/30. Zero lifetime still uses the private
+//! convention of no automatic expiry.
 //!
 //! Motion and segment/ground queries reuse `MunitionEngine` and `SceneSweep`.
 //! A caller supplies the actual muzzle, aim, and shared scene, with the firing
@@ -20,8 +22,6 @@ use crate::munitions::{
     MunitionSpec, OutOfRange, SceneSweep, SweepTarget, Vec3,
 };
 
-pub(crate) const PRIVATE_GRAVITY: f32 = 300.0;
-
 /// `block_type` is the installed physical block, not its aliased weapon row.
 pub(crate) fn mine_placement_spec(block_type: u32) -> Option<MunitionSpec> {
     let lifetime = match block_type {
@@ -31,8 +31,9 @@ pub(crate) fn mine_placement_spec(block_type: u32) -> Option<MunitionSpec> {
     };
     Some(MunitionSpec {
         kind: MunitionKind::MortarArc,
-        speed: 70.0,
-        gravity: PRIVATE_GRAVITY,
+        speed: 100.0,
+        gravity: 300.0,
+        drag: 0.2,
         lifetime,
         // Stop on other vehicles regardless of team; no damage is applied.
         friendly_fire: true,

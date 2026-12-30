@@ -37,6 +37,34 @@ pub(crate) struct FlashProjectile {
     pub(crate) last_tick: Instant,
 }
 
+impl FlashProjectile {
+    /// Build the private flight from an admitted player or robot emitter.
+    /// Activation, ammunition and cooldown remain owned by the caller.
+    pub(crate) fn from_emitter(emitter: SkillEmitter, team: u32, now: Instant) -> Option<Self> {
+        let origin = MunitionOrigin {
+            owner: emitter.owner,
+            team,
+            weapon: u64::from(emitter.weapon_type),
+            block: emitter.block,
+        };
+        let flight = match FlashFlight::new(origin, emitter.pose.pos, emitter.direction) {
+            Ok(flight) => flight,
+            Err(error) => {
+                eprintln!(
+                    "flash projectile for block {} was rejected: {error}",
+                    emitter.block
+                );
+                return None;
+            }
+        };
+        Some(Self {
+            emitter,
+            flight,
+            last_tick: now,
+        })
+    }
+}
+
 pub(crate) fn manages(weapon_type: u32) -> bool {
     weapon_type == FLASH_BUFF_TYPE
 }
@@ -51,37 +79,14 @@ pub(crate) fn prepare(
     request: &CombatRequest,
     team: u32,
     now: Instant,
-) -> Option<(FlashProjectile, [Vec<u8>; 2])> {
+) -> Option<(FlashProjectile, crate::arena::combat::skill_emitter::AmmoLaunch)> {
     if !manages(weapon.weapon_type_id)
         || weapon.config.skill_type.as_deref() != Some("skill_flash_bomb")
     {
         return None;
     }
-    let (emitter, frames) = SkillEmitter::prepare(catalog, member, block, weapon, request)?;
-    let origin = MunitionOrigin {
-        owner: emitter.owner,
-        team,
-        weapon: u64::from(emitter.weapon_type),
-        block: emitter.block,
-    };
-    let flight = match FlashFlight::new(origin, emitter.pose.pos, emitter.direction) {
-        Ok(flight) => flight,
-        Err(error) => {
-            eprintln!(
-                "flash projectile for block {} was rejected: {error}",
-                emitter.block
-            );
-            return None;
-        }
-    };
-    Some((
-        FlashProjectile {
-            emitter,
-            flight,
-            last_tick: now,
-        },
-        frames,
-    ))
+    let (emitter, frames) = SkillEmitter::prepare_ammunition(catalog, member, block, weapon, request)?;
+    Some((FlashProjectile::from_emitter(emitter, team, now)?, frames))
 }
 
 /// The block description requires facing the blast. The strict front-half

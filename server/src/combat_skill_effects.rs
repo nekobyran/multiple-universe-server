@@ -45,6 +45,8 @@ pub enum SkillFamily {
     HealerCore,
     CamouflageUlt,
     Frost,
+    /// A tracker applies its states on contact, never at cast time.
+    TrackerImpact,
     Flash,
     Repulsion,
     /// Timed self-concealment, shared by `skill_phantom` and `skill_phantom_core`.
@@ -86,6 +88,7 @@ impl SkillFamily {
             Self::HealerCore => "skill_healer_core",
             Self::CamouflageUlt => "skill_camouflage_ult",
             Self::Frost => "skill_frost",
+            Self::TrackerImpact => "skill_tracker",
             Self::Flash => "skill_flash_bomb",
             Self::Repulsion => "skill_repulsion",
             Self::Phantom => "skill_phantom",
@@ -115,6 +118,7 @@ impl SkillFamily {
                 EvidenceGap::ControlDuration,
                 EvidenceGap::HpDamage,
             ],
+            Self::TrackerImpact => &[EvidenceGap::ControlStrength],
             Self::Flash => &[EvidenceGap::TargetRadius, EvidenceGap::BuffDeliveryPath],
             Self::Repulsion => &[
                 EvidenceGap::ForceWire,
@@ -212,6 +216,10 @@ pub struct BuffRow {
 /// does not carry yet. `311104002` is deliberately absent: it is an auxiliary
 /// state whose semantics are unresolved.
 const B1_ONLY_INFO_BUFF: &[BuffRow] = &[
+    // info_buff.last_time. None of the tracker rows grants a spec_perm.
+    BuffRow { type_id: 4120, last_time: 4.0, spec_perm: &[] },
+    BuffRow { type_id: 4121, last_time: 4.0, spec_perm: &[] },
+    BuffRow { type_id: 4122, last_time: 5.0, spec_perm: &[] },
     BuffRow {
         type_id: 1031,
         last_time: 3.0,
@@ -285,7 +293,7 @@ pub struct ForceTemplate {
 }
 
 /// `force_<id>.value` / `pos_delta` from
-                                                                              /// has no recovered `pos_delta`, so it stays `None` instead of borrowing a
+                                                                               /// has no recovered `pos_delta`, so it stays `None` instead of borrowing a
 /// sibling vector.
 pub(crate) const fn force_template(type_id: u32) -> Option<ForceTemplate> {
     match type_id {

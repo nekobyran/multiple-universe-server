@@ -1,9 +1,10 @@
-//! Native player Gatling raycast actions during an accepted held skill.
+//! Native repeated ray actions during an accepted held skill.
 
 use std::time::{Duration, Instant};
 
 use super::{IdentityCore, IdentityError};
 use crate::arena::{ArenaMember, Participation};
+use crate::arena::combat::hand_gun::HeldRayPulse;
 use crate::arena::combat::{ActionRecord, CombatCatalog, EquipmentControl, grid_position_key, raycast};
 use crate::arena_infinite::ArenaPhase;
 use crate::trial_messages::BlueprintBlock;
@@ -11,6 +12,7 @@ use crate::trial_messages::BlueprintBlock;
 // The archived 4040 bursts have a 0.1 s median interval. Other Gatling rows
 // use that same private-server cadence until their own timing is recovered.
 const INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const SHOT_INTERVAL: f32 = 0.1;
 
 #[derive(Clone)]
 pub(crate) struct HeldGatling {
@@ -43,15 +45,15 @@ fn action_frame(
     member: &ArenaMember,
     block: &BlueprintBlock,
     aggregate: Option<bool>,
-) -> Result<Option<Vec<u8>>, u32> {
+    now: Instant,
+) -> Result<Option<(Vec<Vec<u8>>, Option<HeldRayPulse>)>, u32> {
     let garage = crate::blueprints::garage_mode(member.plan.id);
     let Some(weapon) = catalog.weapon(garage, block, EquipmentControl::Player) else {
         return Err(block.block_type);
     };
-    if weapon.config.weapon_component.as_deref() != Some("weapon_gatlin") {
-        return Err(weapon.weapon_type_id);
-    }
-    let name = format!("raycast_emit_{}", weapon.weapon_type_id);
+    let ray = weapon.config.held_ray_emitter(weapon.weapon_type_id)
+        .ok_or(weapon.weapon_type_id)?;
+    let name = format!("raycast_emit_{ray}");
     let row = catalog.actions.get(&name).ok_or(weapon.weapon_type_id)?;
     if row.get("template").and_then(serde_json::Value::as_str) != Some("raycast_emit")
         || row.get("client_perform").and_then(serde_json::Value::as_u64) != Some(1)
@@ -98,19 +100,55 @@ fn action_frame(
         data.push(("pos".into(), raycast::vector(origin)));
         data.push(("dir".into(), raycast::vector(direction)));
     }
+    let session = raycast::session();
     let action = ActionRecord {
-        action_type: name.into_bytes(),
+        action_type: name.as_bytes().to_vec(),
         attacker: member.player.id.get() as u64,
         block_guid: block.id,
         emit_guid: 0,
         target: 0,
-        session: raycast::session(),
+        session,
         extra_args: raycast::pack(extra),
         data: raycast::pack(data),
     };
-    crate::arena_messages::combat_action(&action)
-        .map(Some)
-        .map_err(|_| weapon.weapon_type_id)
+    let mut frames = vec![
+        crate::arena_messages::combat_action(&action)
+            .map_err(|_| weapon.weapon_type_id)?,
+    ];
+    frames.extend(catalog.player_recoil_records_for_action(
+        &weapon,
+        member.player.id.get() as u64,
+        block,
+        &member.plan,
+        member.snapshot,
+        barrel,
+        session,
+        aggregate,
+        Some(&name),
+    ));
+    // A single damage name may be used by both a projectile and a ray.
+    // Bind only the direct action of the actual emitted ray to this pulse.
+    let pulse = if matches!(weapon.config.weapon_component.as_deref(),
+        Some("weapon_hand_gun" | "weapon_gatlin"))
+    {
+        let damage_id = row.get("action").and_then(|hits| hits.get("0"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|items| items.iter().find_map(|item| {
+                item.as_str()?.strip_prefix("damage_")?.parse::<u32>().ok()
+            }))
+            .ok_or(weapon.weapon_type_id)?;
+        let ray_range = crate::arena::combat::charge_ray_hit::raycast_world_distance(catalog, &name)
+            .ok_or(weapon.weapon_type_id)?;
+        let range = super::skill_scene_range(weapon.config.max_distance)
+            .map_or(ray_range, |skill| skill.min(ray_range));
+        Some(HeldRayPulse {
+            session, skill: weapon.weapon_type_id, damage_id, range,
+            origin, direction, fired: now,
+        })
+    } else {
+        None
+    };
+    Ok(Some((frames, pulse)))
 }
 
 impl IdentityCore {
@@ -140,7 +178,7 @@ impl IdentityCore {
                     && !view.infinite.as_ref().and_then(|rules| rules.competitor(owner))
                         .is_some_and(|entry| !entry.alive);
                 member.skills.iter().filter_map(move |(block, state)| {
-                    (active && state.is_consuming_fuel() && state.gatling.is_some()
+                    (active && state.has_active_ray()
                         && member.health.values().any(|cell| cell.block_guid == *block && cell.hp > 0)
                         && !view.emp_silence.is_silenced(owner, *block, now))
                         .then_some((*ticket, *block))
@@ -158,11 +196,22 @@ impl IdentityCore {
                 let Some(block) = member.plan.plan.iter().find(|block| block.id == block_guid) else {
                     continue;
                 };
-                match action_frame(&self.config.combat, member, block, aggregate) {
-                    Ok(Some(body)) => {
+                match action_frame(&self.config.combat, member, block, aggregate, now) {
+                    Ok(Some((frames, emitted))) => {
+                        if self.native_physics_qa.is_some_and(|qa| qa.player == member.player.id) {
+                            super::identity_native_physics_qa::held_ray(block.block_type, block.id);
+                        }
                         let pulse = (block.block_type == 4040 && room.match_type() == 800
                             && room.map_scene_id() == 112).then_some((ticket, block_guid));
-                        actions.push((room_id, body, pulse));
+                        if let Some(shot) = emitted
+                            && let Some(state) = room.members.get_mut(&ticket)
+                                .and_then(|member| member.skills.get_mut(&block_guid))
+                        {
+                            state.held_pulses.emit(shot);
+                        }
+                        for (index, body) in frames.into_iter().enumerate() {
+                            actions.push((room_id, body, if index == 0 { pulse } else { None }));
+                        }
                     }
                     Ok(None) => {}
                     Err(weapon) => {

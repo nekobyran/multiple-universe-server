@@ -1,6 +1,6 @@
 //! Room-owned autonomous tanks, native messages and server-owned motion.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use crate::arena::combat::{BlockHealth, CombatCatalog, EquipmentControl, JetFuel};
@@ -20,6 +20,9 @@ use crate::client_gameplay::ClientSnapshot;
 use crate::fields;
 use crate::players::{PlayerId, PlayerStore, PlayerStoreError};
 use crate::trial_messages::StaticBlueprintData;
+
+#[path = "arena_creative_targets.rs"]
+mod creative_targets;
 
 #[path = "arena_bot_navigation.rs"]
 mod bot_navigation;
@@ -74,6 +77,11 @@ pub const REPAIR_DAMAGE_DELAY_SECONDS: f32 = 5.0;
 /// matches the native revive move/camera restore window (`info_revive_config_const`
 /// MOVE_TIME 2.5 + 0.5) and is overridable through `set_revive_protection`.
 pub const DEFAULT_REVIVE_PROTECTION_SECONDS: f32 = 3.0;
+/// Restored training targets reuse the recovered `info_revive_config_const`
+/// automatic revive delay. The same 20 second value is used by the room's
+/// original revive policy for every mode that has one.
+pub const PRACTICE_TARGET_REVIVE_SECONDS: f32 =
+    crate::arena_infinite::AUTO_REVIVE_SECONDS;
 pub const REPAIR_KIT_TRIGGER_DISTANCE: f32 = 175.0;
 /// Capture robots must actually reach a kit before asking for it. The native
 /// 175-unit trigger above stays the human interaction radius; this shorter
@@ -632,6 +640,9 @@ pub struct RoomBotRuntime {
     revive_protection_seconds: Option<f32>,
     /// Previous tick position per human enemy, used to derive their velocity.
     human_positions: BTreeMap<u64, [f32; 3]>,
+    pub(crate) creative_targets: bool,
+    /// A dead slot still counts towards the room's four targets during rejoin.
+    target_revive_at: BTreeMap<u64, (Instant, crate::arena_infinite::DamageSource)>,
     pub projectiles: Vec<BotProjectile>,
     /// Recovered downward acceleration of each fired weapon body. The shell
     /// itself keeps the native `BotProjectile` shape because the identity
@@ -894,7 +905,7 @@ impl RoomBotRuntime {
         block_hash: u32,
         damage: u16,
     ) -> Option<crate::arena::combat::BlockHit> {
-        if self.is_protected(guid) {
+        if !self.roster.get(guid)?.is_alive() || self.is_protected(guid) {
             return None;
         }
         let state = self.states.get_mut(&guid)?;
@@ -909,7 +920,7 @@ impl RoomBotRuntime {
         block_hash: u32,
         damage: f32,
     ) -> Option<crate::combat_shield::OrdinaryShieldHit> {
-        if self.is_protected(guid) {
+        if !self.roster.get(guid)?.is_alive() || self.is_protected(guid) {
             return None;
         }
         let state = self.states.get_mut(&guid)?;
@@ -935,6 +946,9 @@ impl RoomBotRuntime {
     ) -> Vec<(u64, u32, crate::combat_shield::ShieldSync)> {
         let mut frames = Vec::new();
         for (guid, state) in self.states.iter_mut() {
+            if !self.roster.get(*guid).is_some_and(|actor| actor.is_alive()) {
+                continue;
+            }
             let blocks: Vec<(u32, u32)> = state
                 .health
                 .iter()
@@ -1033,30 +1047,75 @@ impl RoomBotRuntime {
         restore_bot_damage(guid, state, actor, catalog)
     }
 
-    pub fn remove_block(&mut self, guid: u64, block_guid: u64, catalog: &CombatCatalog) {
+    pub fn remove_blocks(
+        &mut self,
+        guid: u64,
+        removed: &[(u32, u64)],
+        catalog: &CombatCatalog,
+    ) {
         let Some(actor) = self.roster.get_mut(guid) else {
             return;
         };
-        actor.remove_block(block_guid);
+        for &(_, block_guid) in removed {
+            actor.remove_block(block_guid);
+        }
         let mass = crate::arena_messages::plan_mass(catalog, actor.blueprint());
         actor.set_mass(mass);
         if let Some(state) = self.states.get_mut(&guid) {
+            for &(block_hash, _) in removed {
+                state.health.remove(&block_hash);
+            }
             state.policy.physics.mass = mass;
+            let removed_guids: BTreeSet<u64> =
+                removed.iter().map(|&(_, block_guid)| block_guid).collect();
             for (force_id, force) in &state.forces {
-                if force.block_guid == block_guid {
+                if removed_guids.contains(&force.block_guid) {
                     self.issued.remove(force_id);
                 }
             }
             state
                 .forces
-                .retain(|_, force| force.block_guid != block_guid);
-            state.rest.remove(&block_guid);
+                .retain(|_, force| !removed_guids.contains(&force.block_guid));
+            state
+                .rest
+                .retain(|block_guid, _| !removed_guids.contains(block_guid));
             state.repair = None;
             state.last_damage = Instant::now();
         }
     }
 
+    pub fn remove_block(&mut self, guid: u64, block_guid: u64, catalog: &CombatCatalog) {
+        let removed = self
+            .states
+            .get(&guid)
+            .and_then(|state| {
+                state.health.iter().find_map(|(&hash, block)| {
+                    (block.block_guid == block_guid).then_some((hash, block_guid))
+                })
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
+        self.remove_blocks(guid, &removed, catalog);
+    }
+
     pub fn mark_dead(&mut self, guid: u64) {
+        self.mark_dead_at(guid, Instant::now());
+    }
+
+    pub fn mark_dead_at(&mut self, guid: u64, now: Instant) {
+        self.mark_dead_from(guid, now, crate::arena_infinite::DamageSource::default());
+    }
+
+    pub(crate) fn mark_dead_from(
+        &mut self,
+        guid: u64,
+        now: Instant,
+        source: crate::arena_infinite::DamageSource,
+    ) {
+        let target = self
+            .states
+            .get(&guid)
+            .is_some_and(|state| state.policy.stationary);
         if let Some(actor) = self.roster.get_mut(guid) {
             actor.set_alive(false);
         }
@@ -1073,6 +1132,26 @@ impl RoomBotRuntime {
             state.last_kit_request = None;
             state.protected_until = None;
         }
+        if target {
+            // A mode callback can report the same death after the hit tick.
+            // Keep the first deadline and its actual attacker.
+            let delay = self.target_delay(guid);
+            self.target_revive_at.entry(guid).or_insert((now + delay, source));
+        } else {
+            self.target_revive_at.remove(&guid);
+        }
+    }
+
+    pub fn take_due_target_revivals(&mut self, now: Instant) -> Vec<u64> {
+        let due = self
+            .target_revive_at
+            .iter()
+            .filter_map(|(&guid, &(at, _))| (at <= now).then_some(guid))
+            .collect::<Vec<_>>();
+        for guid in &due {
+            self.target_revive_at.remove(guid);
+        }
+        due
     }
 
     pub fn revive(
@@ -1082,6 +1161,7 @@ impl RoomBotRuntime {
         catalog: &CombatCatalog,
     ) -> Result<(), BotRuntimeError> {
         let protection = self.revive_protection();
+        self.target_revive_at.remove(&guid);
         let Some(state) = self.states.get_mut(&guid) else {
             return Ok(());
         };
@@ -1276,10 +1356,14 @@ impl RoomBotRuntime {
         {
             return self.reconcile_team_slots(humans, template, catalog, policy);
         }
-        let desired = if humans > 0 {
-            policy.desired_bots.min(5usize.saturating_sub(humans))
-        } else {
+        let desired = if humans == 0 {
             0
+        } else if policy.stationary && !policy.slots.is_empty() {
+            // Fixed practice vehicles belong to the scene, not the five
+            // combat seats. Retiring one also discards its pending revive.
+            policy.desired_bots.min(policy.slots.len())
+        } else {
+            policy.desired_bots.min(5usize.saturating_sub(humans))
         };
         self.reconcile_unthemed(desired, template, catalog, policy)
     }
@@ -1594,9 +1678,26 @@ impl RoomBotRuntime {
         let mut frames = Vec::new();
         for (&guid, state) in &self.states {
             let actor = self.roster.get(guid).expect("bot state and roster agree");
+            if let Some(&(_, source)) = self.target_revive_at.get(&guid) {
+                if self.is_creative_target(guid) {
+                    continue;
+                }
+                // Game1024 needs an existing tank. Its live plan may already
+                // lack the destroyed core, so use the same plan as revival.
+                let plan = &state.respawn_plan;
+                frames.push(actor.robot_entry(state.entry)?);
+                frames.push(crate::arena_messages::update_tank_plan(
+                    guid, plan, crate::arena_messages::plan_mass(catalog, plan),
+                    crate::trial_messages::TankUpdateSource::Init3, catalog,
+                    crate::blueprints::garage_mode(plan.id),
+                )?);
+                frames.push(crate::arena_messages::physics_full(guid, &actor.snapshot()));
+                frames.push(crate::arena_infinite::encode_tank_die(guid, source));
+                continue;
+            }
             frames.extend(actor.entry_frames(state.entry, catalog)?);
             frames.extend(combat_health_frames(guid, &state.health));
-            frames.extend(shield_enable_frames(guid, actor.blueprint()));
+            frames.extend(self.stage_shield_frames(guid));
         }
         Ok(frames)
     }
@@ -1621,7 +1722,7 @@ impl RoomBotRuntime {
     pub fn initial_physics_frames_for(&self, guids: &[u64]) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
         for &guid in guids {
-            if !self.states.contains_key(&guid) {
+            if !self.states.contains_key(&guid) || self.target_revive_at.contains_key(&guid) {
                 continue;
             }
             let actor = self.roster.get(guid).expect("bot state and roster agree");
@@ -1638,6 +1739,7 @@ impl RoomBotRuntime {
         actor.set_alive(false);
         let mut frames = Vec::new();
         self.states.remove(&guid);
+        self.target_revive_at.remove(&guid);
         frames.push(crate::arena_messages::delete_entity(guid));
         frames
     }
@@ -1918,20 +2020,37 @@ impl RoomBotRuntime {
                         .iter()
                         .find(|spec| spec.block_type == block.block_type)
                         .and_then(|spec| spec.cooldown_seconds);
-                    let cadence = explicit.or_else(|| weapon.config.fire_cadence());
+                    let cadence = explicit
+                        .or_else(|| weapon.config.fire_cadence())
+                        .or_else(|| {
+                            crate::arena::combat::firegun::manages(
+                                block.block_type,
+                                weapon.weapon_type_id,
+                            )
+                            .then(|| {
+                                crate::arena::combat::firegun::PULSE_INTERVAL.as_secs_f32()
+                            })
+                        });
                     let emitter = catalog
                         .emitter_profile(&weapon.config)
                         .filter(|profile| !profile.raycast);
-                    let projectile = emitter.and_then(|profile| {
+                    let projectile = if crate::arena::volley::mortar::venture_tower(block.block_type) {
                         Some(ProjectileSpec {
-                            speed: weapon
-                                .config
-                                .muzzle_velocity
-                                .or(profile.force)
-                                .filter(|speed| speed.is_finite() && *speed > 0.0)?,
-                            gravity: profile.gravity.unwrap_or(0.0),
+                            speed: weapon.config.muzzle_velocity? * 10.0,
+                            gravity: weapon.config.custom_gravity?,
                         })
-                    });
+                    } else {
+                        emitter.and_then(|profile| {
+                            let force = profile
+                                .force
+                                .or(weapon.config.muzzle_velocity)
+                                .filter(|speed| speed.is_finite() && *speed > 0.0)?;
+                            Some(ProjectileSpec {
+                                speed: force * 10.0,
+                                gravity: profile.gravity.unwrap_or(0.0),
+                            })
+                        })
+                    };
                     Some((block.id, cadence, projectile))
                 })
                 .collect();
@@ -2773,36 +2892,70 @@ impl RoomBotRuntime {
             if let Some(intent) = result.fire
                 && actor.accept_fire(intent.shot_id).is_some()
             {
+                let mut identity_firegun = false;
                 let block = actor
                     .blueprint()
                     .plan
                     .iter()
-                    .find(|block| block.id == intent.block_guid);
-                let weapon = block.and_then(|block| {
+                    .find(|block| block.id == intent.block_guid)
+                    .cloned();
+                let weapon = block.as_ref().and_then(|block| {
                     catalog.weapon(garage, block, EquipmentControl::AutonomousRobot)
                 });
-                // Recovered `recoil_*` start action: the shooter's own tank is
-                // pushed opposite the barrel that fired. Only rows that name
-                // the action carry an impulse; the rest stay untouched.
+                // Recovered explicit `recoil_*` action or the inline recoil
+                // on the runtime raycast/emit row: the shooter's own tank is
+                // pushed opposite the muzzle direction. Rows without a
+                // positive value stay untouched.
                 let recoil = weapon.as_ref().and_then(|weapon| catalog.recoil(weapon));
                 if let Some(recoil) = recoil {
+                    let origin = block
+                        .as_ref()
+                        .and_then(|block| <[i16; 3]>::try_from(block.position.as_slice()).ok())
+                        .map(crate::arena::combat::grid_position_key)
+                        .map(|key| {
+                            crate::arena::volley::block_world_position(result.snapshot, key)
+                        })
+                        .unwrap_or(result.snapshot.pos);
                     let direction = [
-                        intent.aim_point.x - result.snapshot.pos[0],
-                        intent.aim_point.y - result.snapshot.pos[1],
-                        intent.aim_point.z - result.snapshot.pos[2],
+                        intent.aim_point.x - origin[0],
+                        intent.aim_point.y - origin[1],
+                        intent.aim_point.z - origin[2],
                     ];
                     let impulse = CombatCatalog::recoil_velocity(
                         recoil,
                         state.policy.physics.mass,
                         direction,
-                        dt,
-                        state.policy.physics.force_unit,
                     );
                     for (velocity, delta) in state.velocity.iter_mut().zip(impulse) {
                         *velocity += delta;
                     }
+                    let body = crate::arena_messages::plan_geometry(
+                        catalog,
+                        crate::blueprints::garage_mode(actor.blueprint().id),
+                        actor.blueprint(),
+                        state.policy.physics.mass,
+                    );
+                    let mut angular = CombatCatalog::recoil_angular_velocity(
+                        recoil,
+                        direction,
+                        origin,
+                        result.snapshot.pos,
+                        body.mass_center(),
+                        body.inertia(),
+                        result.snapshot.rotation,
+                    );
+                    // Grounded suspension has no rotational contact solver in
+                    // this private motion proxy. Keep the yaw torque and let
+                    // ground reaction absorb pitch/roll until the hull is
+                    // airborne; applying full three-axis torque here lifted
+                    // planted feet off every surface.
+                    if result.snapshot.grounded != 0 || result.snapshot.in_contact != 0 {
+                        angular[0] = 0.0;
+                        angular[2] = 0.0;
+                    }
+                    actor.apply_angular_impulse(angular);
                 }
-                if let (Some(block), Some(weapon)) = (block, weapon.as_ref()) {
+                if let (Some(block), Some(weapon)) = (block.as_ref(), weapon.as_ref()) {
                     let component = weapon.config.weapon_component.as_deref();
                     let emitter = catalog.attack_emitter(&weapon.config);
                     let gravity = emitter
@@ -2820,9 +2973,16 @@ impl RoomBotRuntime {
                     // skill projectiles and their frames.
                     // Other equipped attacks need a server body here to reach HP
                     // on a robot without a client.
+                    let is_firegun = crate::arena::combat::firegun::manages(
+                        block.block_type,
+                        weapon.weapon_type_id,
+                    );
                     let handled_by_identity = (matches!(block.block_type, 4100..=4102)
                         && component == Some("weapon_projectile"))
+                        || is_firegun
+                        || crate::arena::volley::mortar::venture_tower(block.block_type)
                         || crate::arena_bot_skill_emitters::classify(block.block_type, weapon).is_some();
+                    identity_firegun = is_firegun;
                     let direct = weapon.config.is_direct_attack();
                     let body = emitter.is_some() || direct;
                     if body && !handled_by_identity {
@@ -2832,13 +2992,20 @@ impl RoomBotRuntime {
                             .iter()
                             .find(|spec| spec.block_type == block.block_type)
                             .map(|spec| spec.range)
-                            .or(weapon.config.max_distance)
-                            .or_else(|| emitter.and_then(|row| row.max_range))
+                            .or_else(|| {
+                                emitter.and_then(|row| row.max_range).map(|range| range * 10.0)
+                            })
+                            .or_else(|| weapon.config.max_distance.map(|range| range * 10.0))
                             .unwrap_or(0.0);
-                        let speed = weapon
-                            .config
-                            .muzzle_velocity
-                            .or_else(|| emitter.and_then(|row| row.force))
+                        let speed = emitter
+                            .and_then(|row| row.force)
+                            .map(|speed| speed * 10.0)
+                            .or_else(|| {
+                                weapon
+                                    .config
+                                    .muzzle_velocity
+                                    .map(|speed| if direct { speed } else { speed * 10.0 })
+                            })
                             .or_else(|| (direct && dt > 0.0).then_some(range / dt))
                             .filter(|speed| speed.is_finite() && *speed > 0.0)
                             .unwrap_or(0.0);
@@ -2929,7 +3096,7 @@ impl RoomBotRuntime {
                 // No reliable 1033 session-to-shot correlation is known yet.
                 // The policy metric records the geometric prediction; the
                 // later settle is idempotent and cannot add a second hit.
-                if !is_grenade {
+                if !is_grenade && !identity_firegun {
                     actor.resolve_shot(intent.shot_id, hit);
                 }
                 out.shots.push(BotShotOutcome { intent, hit });
@@ -3001,7 +3168,7 @@ fn repair_status_frame(id: u16, guid: u64, delay: Option<f32>) -> Vec<u8> {
     body
 }
 
-fn track(guid: u64, target: Option<u64>) -> Vec<u8> {
+pub(crate) fn track(guid: u64, target: Option<u64>) -> Vec<u8> {
     let mut out = crate::wire::encode_message_id(543).expect("original message ID");
     out.extend(fields::encode_u64(guid));
     out.extend(fields::encode_u64(target.unwrap_or(0)));

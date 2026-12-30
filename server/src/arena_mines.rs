@@ -19,6 +19,7 @@ pub(crate) struct RoomMinelayers {
 }
 
 pub(crate) struct MineProjectile {
+    pub(crate) shot: crate::arena::volley::LauncherShot,
     pub(crate) emitter: SkillEmitter,
     pub(crate) placement: MinePlacement,
     pub(crate) last_tick: Instant,
@@ -29,6 +30,7 @@ impl MineProjectile {
         block_type: u32,
         team: u32,
         emitter: SkillEmitter,
+        shot: crate::arena::volley::LauncherShot,
         now: Instant,
     ) -> Result<Self, MinePlacementError> {
         let origin = MunitionOrigin {
@@ -40,6 +42,7 @@ impl MineProjectile {
         let placement =
             MinePlacement::new(block_type, origin, emitter.pose.pos, emitter.direction)?;
         Ok(Self {
+            shot,
             emitter,
             placement,
             last_tick: now,
@@ -58,13 +61,13 @@ pub(crate) fn prepare(
     weapon: &EquippedWeapon,
     request: &CombatRequest,
     team: u32,
-) -> Option<(MineProjectile, [Vec<u8>; 2])> {
+) -> Option<(MineProjectile, super::skill_emitter::AmmoLaunch)> {
     if weapon.config.skill_type.as_deref() != Some("skill_minelayer") {
         return None;
     }
-    let (emitter, frames) = SkillEmitter::prepare(catalog, member, block, weapon, request)?;
+    let (emitter, frames) = SkillEmitter::prepare_ammunition(catalog, member, block, weapon, request)?;
     let projectile =
-        match MineProjectile::from_emitter(block.block_type, team, emitter, Instant::now()) {
+        match MineProjectile::from_emitter(block.block_type, team, emitter, frames.shot, Instant::now()) {
             Ok(projectile) => projectile,
             Err(error) => {
                 eprintln!("minelayer {} did not launch: {error}", block.id);
@@ -88,10 +91,56 @@ pub(crate) fn armed_frames(landed: MineLanding) -> [Vec<u8>; 2] {
     [indicator, with_guid(350, landed.projectile_guid)]
 }
 
+// Triggered 6010 emitters in the editor capture place their effect 30 units
+// above the final body. Destroyed mines and round cleanup are not triggers.
+fn burst_center(landing: MineLanding) -> [f32; 3] {
+    let [x, y, z] = landing.position;
+    [x, y + 30.0, z]
+}
+
+fn burst_frames(landing: MineLanding, target: u64) -> Vec<Vec<u8>> {
+    use super::raycast::{pack, session, vector};
+    let name = match landing.weapon_type {
+        6010 => "sfx_601001",
+        6011 | 4006012 | 1006011 => "sfx_601101",
+        _ => return Vec::new(),
+    };
+    let pos = burst_center(landing);
+    let up = [0.0, 1.0, 0.0];
+    let mut effect = super::ActionRecord {
+        action_type: name.as_bytes().to_vec(),
+        attacker: landing.owner,
+        block_guid: landing.block_guid,
+        emit_guid: landing.projectile_guid,
+        target,
+        session: session(),
+        extra_args: pack(vec![
+            ("weapon_type".into(), landing.weapon_type.into()),
+            ("force_dir".into(), vector(up)),
+            ("weapon_hash".into(), landing.block_hash.into()),
+            ("pos".into(), vector(pos)),
+            ("skin_type".into(), landing.skin.into()),
+        ]),
+        data: pack(vec![
+            ("pos".into(), vector(pos)),
+            ("dir".into(), vector(up)),
+            ("skin_type".into(), landing.skin.into()),
+        ]),
+    };
+    let mut frames = vec![arena_messages::combat_action(&effect).expect("bounded mine effect")];
+    if landing.weapon_type == 6010 {
+        effect.action_type = b"sound_601001".to_vec();
+        effect.data = pack(vec![("skin_type".into(), landing.skin.into())]);
+        frames.push(arena_messages::combat_action(&effect).expect("bounded mine sound"));
+    }
+    frames
+}
+
 pub(crate) fn end_frames(end: MineEnd) -> Result<Vec<Vec<u8>>, MunitionWireError> {
     let mut frames = Vec::with_capacity(3);
     let landing = end.landing;
-    let reason = if matches!(end.reason, MineEndReason::Triggered(_)) {
+    let reason = if let MineEndReason::Triggered(target) = end.reason {
+        frames.extend(burst_frames(landing, target.guid()));
         frames.push(munitions::encode_mine_explode(landing.projectile_guid)?);
         EmitterDestroyReason::SelfBomb
     } else {
@@ -113,18 +162,21 @@ pub(crate) fn trigger_effects(
     catalog: &CombatCatalog,
     end: MineEnd,
     now: Instant,
-) -> (Option<ArenaFrame>, Option<CombatHit>) {
+) -> (Option<ArenaFrame>, Vec<CombatHit>) {
     let MineEndReason::Triggered(target) = end.reason else {
-        return (None, None);
+        return (None, Vec::new());
     };
     let landing = end.landing;
     // The lower and upper measured rows use the existing damage table. For
     // the unrecovered top tier and the AI variant this private server reuses
     // the tier-two hit entry. The player stage row names only a visual action.
+    // In trial 1090 it is the sole weapon against two kill targets. Use the
+    // base mine profile there only, after a real armed enemy trigger.
     let damage_row = match landing.weapon_type {
         6010 | 6011 => landing.weapon_type,
+        1006010 if room.match_type() == 800 && room.map_scene_id() == 118 => 6010,
         4006012 | 1006011 => 6011,
-        _ => return (None, None),
+        _ => return (None, Vec::new()),
     };
     let force = catalog
         .actions
@@ -148,13 +200,13 @@ pub(crate) fn trigger_effects(
                 .iter()
                 .find(|(_, m)| m.player.id.get() as u64 == guid)
             else {
-                return (None, None);
+                return (None, Vec::new());
             };
             (guid, block_hash, member.snapshot, Some(*ticket))
         }
         MineTarget::Robot { guid, block_hash } => {
             let Some(bot) = room.bots.actor(guid) else {
-                return (None, None);
+                return (None, Vec::new());
             };
             (guid, block_hash, bot.snapshot(), None)
         }
@@ -196,54 +248,42 @@ pub(crate) fn trigger_effects(
             body: arena_messages::add_server_continuous_force(id, local, [0.0; 3], 0, 1),
         })
     });
-    let hit = catalog.weapon_damage(damage_row).and_then(|profile| {
-        let block_type = if let Some(ticket) = ticket {
-            room.members
-                .get(&ticket)?
-                .health
-                .get(&block_hash)?
-                .block_type
-        } else {
-            room.bots.health(guid)?.get(&block_hash)?.block_type
-        };
-        let damage = if super::is_core(block_type) {
+    let Some(profile) = catalog.weapon_damage(damage_row) else {
+        return (impulse, Vec::new());
+    };
+    let center = burst_center(landing);
+    // The original 6010 logs show multiple detached groups per explosion but
+    // not individual HP deltas. Use the local_combat.overlap fallback radii
+    // for secondary contacts, retaining the server's per-column damage rows.
+    let radius = if damage_row == 6010 { 40.0 } else { 30.0 };
+    let nearby = crate::arena::volley::grenade_targets(
+        room, landing.owner, center, radius, Some((guid, block_hash)),
+    );
+    let action = format!("damage_{damage_row}");
+    let break_core = !room.infinite.as_ref()
+        .is_some_and(|rules| rules.phase() == ArenaPhase::Running);
+    let mut hits = Vec::new();
+    for (target, key) in std::iter::once((guid, block_hash))
+        .chain(nearby.into_iter().map(|hit| (hit.target, hit.block_hash)))
+    {
+        if !crate::arena_mine_lifecycle::eligible(room, landing.owner, target, now) {
+            continue;
+        }
+        let member = room.members.iter()
+            .find(|(_, member)| member.player.id.get() as u64 == target);
+        let Some(kind) = room.block_type_of(target, key) else { continue };
+        let damage = if super::is_core(kind) {
             profile.damage_vs_core
         } else {
             profile.damage_vs_module
         };
-        let action = format!("damage_{damage_row}");
-        let break_core = !room
-            .infinite
-            .as_ref()
-            .is_some_and(|rules| rules.phase() == ArenaPhase::Running);
-        let outcome = if let Some(ticket) = ticket {
-            room.resolve_member_hit(
-                ticket,
-                block_hash,
-                damage,
-                action.as_bytes(),
-                landing.owner,
-                landing.position,
-                break_core,
-                catalog,
-            )
-        } else {
-            room.resolve_bot_hit_from(
-                landing.owner,
-                guid,
-                block_hash,
-                damage,
-                action.as_bytes(),
-                break_core,
-                catalog,
-            )
-        }?;
-        room.reveal_after_damage_at(guid, now);
-        Some(CombatHit {
-            outcome,
-            attacker: landing.owner,
-            weapon_type: landing.weapon_type,
-        })
-    });
-    (impulse, hit)
+        let Some(outcome) = room.resolve_physical_hit(
+            member.map(|(ticket, _)| *ticket),
+            super::hitscan::HitTarget { target, block_hash: key },
+            damage, action.as_bytes(), landing.owner, center, break_core, catalog,
+        ) else { continue };
+        room.reveal_after_damage_at(target, now);
+        hits.push(CombatHit { outcome, attacker: landing.owner, weapon_type: landing.weapon_type });
+    }
+    (impulse, hits)
 }

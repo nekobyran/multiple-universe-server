@@ -23,7 +23,7 @@ use crate::arena::{ArenaRoom, MemberId, Participation, RoomId};
 use crate::arena_geometry::ArenaGeometry;
 use crate::arena_infinite::ArenaPhase;
 use crate::arena_skills::{self, PlacedKind, PlacedSkills};
-use crate::combat_skill_effects::{self, BuffEffect, EffectEventKind, Reapply, SkillFamily};
+use crate::combat_skill_effects::{self, BuffEffect, Reapply, SkillFamily};
 use crate::combat_skill_runtime::{RoomSkillParticipant, room_participants};
 use crate::combat_status::TeamScope;
 
@@ -283,20 +283,7 @@ impl IdentityCore {
             .runtime
             .tick_room(room, elapsed)
             .map_err(|_| IdentityError::Protocol)?;
-        let mut frames = Vec::new();
-        for event in events {
-            if matches!(
-                event.kind,
-                EffectEventKind::Removed | EffectEventKind::Expired
-            ) {
-                state.origins.remove(&RoomBuffKey {
-                    target: event.target,
-                    type_id: event.type_id,
-                    skin_type: event.skin_type,
-                });
-            }
-            frames.push(event.frame());
-        }
+        let mut frames = state.finish_effects(events);
         for target in &cast.targets {
             let event = state
                 .runtime

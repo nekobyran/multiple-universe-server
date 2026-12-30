@@ -8,6 +8,19 @@ use super::charge_ray::{ChargeRay, ChargeRayAction, ChargeRayPhase};
 use super::{CombatCatalog, CombatHit, EquipmentControl, hitscan};
 use crate::arena::{ArenaRoom, Participation};
 
+/// Native `shoot_raycast_only_one_time` builds its endpoint as
+/// `start + forward * BLOCK_SIZE * raycast_cfg.distance`.
+pub(crate) fn raycast_world_distance(catalog: &CombatCatalog, action_type: &str) -> Option<f32> {
+    let distance = catalog
+        .actions
+        .get(action_type)?
+        .get("distance")?
+        .as_f64()?;
+    let world_distance = distance * f64::from(crate::arena::volley::BLOCK_SIZE);
+    (world_distance.is_finite() && world_distance > 0.0 && world_distance <= f64::from(f32::MAX))
+        .then_some(world_distance as f32)
+}
+
 pub(crate) enum ChargeRayExecution {
     /// The room, owner, equipped block or current barrel no longer permits fire.
     InvalidEmitter { disable: Option<ChargeRayAction> },
@@ -34,6 +47,7 @@ fn live_muzzle(
     room: &ArenaRoom,
     attacker: u64,
     block_guid: u64,
+    action_type: &str,
     catalog: &CombatCatalog,
 ) -> Option<([f32; 3], [f32; 3], f32)> {
     if room.combat_alive.get(&attacker) == Some(&false)
@@ -72,10 +86,7 @@ fn live_muzzle(
     if weapon.weapon_type_id != 3704010 || weapon.config.component() != Some("skill_railgun") {
         return None;
     }
-    let max_distance = weapon
-        .config
-        .max_distance
-        .filter(|distance| distance.is_finite() && *distance > 0.0)?;
+    let max_distance = raycast_world_distance(catalog, action_type)?;
     let barrel = member.barrels.get(&block_guid)?;
     if !matches!(barrel.selected, -1 | 0) {
         return None;
@@ -103,22 +114,35 @@ fn live_muzzle(
     Some((muzzle, direction, max_distance))
 }
 
+/// HP applied by one phase. The pulse uses the recovered per-hit row; the
+/// final blast uses its separately published value (see
+/// `arena_charge_ray_runtime::FINAL_BLAST_DAMAGE`).
+pub(crate) fn phase_damage(phase: ChargeRayPhase, pulse: u16, final_blast: u16) -> u16 {
+    match phase {
+        ChargeRayPhase::Pulse(_) => pulse,
+        ChargeRayPhase::Final => final_blast,
+    }
+}
+
 /// Consume and execute one phase using the existing scene/target/HP path.
-/// `hp_damage` is a caller-selected private-server value, not a recovered
-/// original value. The caller runs the returned hit through `room_hit_tick`.
+/// `pulse_damage` is the recovered per-hit value; `final_damage` is the separate
+/// final-blast value the same source publishes. The caller runs the returned hit
+/// through `room_hit_tick`.
 pub(crate) fn execute(
     room: &mut ArenaRoom,
     charge: &mut ChargeRay,
     action: ChargeRayAction,
     attacker: u64,
     block_guid: u64,
-    hp_damage: u16,
+    pulse_damage: u16,
+    final_damage: u16,
     catalog: &CombatCatalog,
 ) -> ChargeRayExecution {
     let Some(phase) = charge.claim_ray(&action) else {
         return ChargeRayExecution::AlreadyUsed;
     };
-    let Some((muzzle, direction, max_distance)) = live_muzzle(room, attacker, block_guid, catalog)
+    let Some((muzzle, direction, max_distance)) =
+        live_muzzle(room, attacker, block_guid, &action.action_type, catalog)
     else {
         return ChargeRayExecution::InvalidEmitter {
             disable: charge.cancel(),
@@ -127,12 +151,13 @@ pub(crate) fn execute(
     let target = hitscan::find_target(room, attacker, muzzle, direction, max_distance);
     let hit = target.and_then(|target| {
         let block_type = room.block_type_of(target.target, target.block_hash)?;
-        let is_shield =
-            super::is_shield_block(block_type) || super::is_ult_shield_block(block_type);
+        let is_shield = (super::is_shield_block(block_type) || super::is_ult_shield_block(block_type))
+            && !room.generator_exposed(target.target, target.block_hash, block_type);
         let damage_action = match phase {
             ChargeRayPhase::Pulse(_) => "damage_3704010_1",
             ChargeRayPhase::Final => "damage_3704010_3",
         };
+        let hp_damage = phase_damage(phase, pulse_damage, final_damage);
         // The stage's emitter is needed to select its shield attribute. Hull
         // hits keep the damage action for the existing break/debris feedback.
         let hit_action = if is_shield {
@@ -149,27 +174,9 @@ pub(crate) fn execute(
             .iter()
             .find(|(_, member)| member.player.id.get() as u64 == target.target)
             .map(|(ticket, _)| *ticket);
-        let outcome = match ticket {
-            Some(ticket) => room.resolve_member_hit(
-                ticket,
-                target.block_hash,
-                hp_damage,
-                hit_action.as_bytes(),
-                attacker,
-                muzzle,
-                break_core,
-                catalog,
-            ),
-            None => room.resolve_bot_hit_from(
-                attacker,
-                target.target,
-                target.block_hash,
-                hp_damage,
-                hit_action.as_bytes(),
-                break_core,
-                catalog,
-            ),
-        }?;
+        let outcome = room.resolve_physical_hit(
+            ticket, target, hp_damage, hit_action.as_bytes(), attacker, muzzle, break_core, catalog,
+        )?;
         room.reveal_after_damage(target.target);
         Some(CombatHit {
             outcome,
@@ -183,3 +190,5 @@ pub(crate) fn execute(
         hit,
     }
 }
+
+

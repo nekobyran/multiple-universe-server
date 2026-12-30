@@ -406,6 +406,11 @@ pub struct BotActor {
     /// Blueprint mass sent with Game1000; the client builds the tank collision
     /// cells from this value, so it must match the server integration mass.
     mass: f32,
+    /// Steering heading without the transient impulse rotation composed below.
+    drive_yaw: f32,
+    /// Barrel-point recoil is an orientation impulse separate from steering.
+    impact_rotation: [f32; 4],
+    impact_angular_velocity: [f32; 3],
     snapshot: ClientSnapshot,
     alive: bool,
     policy: BotPolicy,
@@ -515,6 +520,9 @@ impl BotActor {
             name: "陪练机器人".as_bytes().to_vec(),
             plan,
             mass: crate::arena_messages::ARENA_TANK_MASS,
+            drive_yaw: quaternion_yaw(initial.rotation),
+            impact_rotation: [0.0, 0.0, 0.0, 1.0],
+            impact_angular_velocity: [0.0; 3],
             snapshot: initial,
             alive: true,
             policy: BotPolicy::new(config, catalog.clone()),
@@ -879,9 +887,25 @@ impl BotActor {
     /// Restore upright orientation in the authoritative pose after repair.
     pub fn upright_after_repair(&mut self) {
         crate::client_gameplay::upright_snapshot(&mut self.snapshot);
+        self.drive_yaw = quaternion_yaw(self.snapshot.rotation);
+        self.impact_rotation = [0.0, 0.0, 0.0, 1.0];
+        self.impact_angular_velocity = [0.0; 3];
         self.tilt = 0.0;
         self.tilt_rate = 0.0;
         self.yaw_rate = 0.0;
+    }
+
+    /// Add the angular impulse from a recovered barrel-point recoil action.
+    pub(crate) fn apply_angular_impulse(&mut self, velocity: [f32; 3]) {
+        if velocity.iter().all(|value| value.is_finite()) {
+            for (current, delta) in self
+                .impact_angular_velocity
+                .iter_mut()
+                .zip(velocity)
+            {
+                *current += delta;
+            }
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -928,6 +952,8 @@ impl BotActor {
             self.alive = false;
             self.proposal = None;
             self.launch_proposal = None;
+            self.impact_rotation = [0.0, 0.0, 0.0, 1.0];
+            self.impact_angular_velocity = [0.0; 3];
             let mut cancels = Vec::new();
             for jet in &mut self.jets {
                 if let Some(force) = jet.active_force.take() {
@@ -1096,13 +1122,22 @@ impl BotActor {
         );
         let from = self.snapshot;
         let dt = self.motion.tick_dt.max(0.0);
+        let next_impact_rotation = if dt > 0.0 {
+            integrate_impact_rotation(
+                self.impact_rotation,
+                self.impact_angular_velocity,
+                dt,
+            )
+        } else {
+            self.impact_rotation
+        };
         let mut proposed = from;
         proposed.frame_cnt = from.frame_cnt.wrapping_add(1);
         proposed.velocity = [0.0; 3];
         proposed.angular_velocity = [0.0; 3];
         let mut next_drive_velocity = [0.0; 3];
         let mut drive_request = [0.0; 3];
-        let current_yaw = quaternion_yaw(from.rotation);
+        let current_yaw = self.drive_yaw;
         let mut yaw = current_yaw;
         let mut yaw_rate = self.yaw_rate;
 
@@ -1233,7 +1268,6 @@ impl BotActor {
                     self.step_drive_velocity(desired, heading, stopping, speed, dt)
                 }
             };
-            proposed.rotation = pose_quaternion(yaw, self.tilt);
             proposed.pos = [
                 from.pos[0] + velocity[0] * dt,
                 from.pos[1],
@@ -1244,6 +1278,8 @@ impl BotActor {
             next_drive_velocity = velocity;
             drive_request = velocity;
         }
+        proposed.rotation =
+            compose_impact_rotation(next_impact_rotation, pose_quaternion(yaw, self.tilt));
         // Gravity and already-issued server forces continue even after the
         // current target disappears. The world owns those inputs.
         let (mut accepted, resolved) = match world.resolve_motion(self.guid, &from, &proposed) {
@@ -1310,9 +1346,28 @@ impl BotActor {
             self.tilt = approach(previous_tilt, target_tilt, self.drive.slope_alignment * dt);
             self.tilt_rate = (self.tilt - previous_tilt) / dt;
             self.yaw_rate = yaw_rate;
-            accepted.rotation = pose_quaternion(yaw, self.tilt);
-            accepted.angular_velocity[0] = self.tilt_rate;
-            accepted.angular_velocity[1] = yaw_rate;
+            self.drive_yaw = yaw;
+            self.impact_rotation = next_impact_rotation;
+            let decay = (-self.drive.knockback_recovery * dt).exp().clamp(0.0, 1.0);
+            self.impact_angular_velocity = self.impact_angular_velocity.map(|value| value * decay);
+            if self
+                .impact_angular_velocity
+                .iter()
+                .map(|value| value * value)
+                .sum::<f32>()
+                <= 1.0e-8
+            {
+                self.impact_angular_velocity = [0.0; 3];
+            }
+            accepted.rotation = compose_impact_rotation(
+                self.impact_rotation,
+                pose_quaternion(yaw, self.tilt),
+            );
+            accepted.angular_velocity = [
+                self.tilt_rate + self.impact_angular_velocity[0],
+                yaw_rate + self.impact_angular_velocity[1],
+                self.impact_angular_velocity[2],
+            ];
         } else {
             self.yaw_rate = 0.0;
             self.tilt_rate = 0.0;
@@ -1437,6 +1492,41 @@ impl BotActor {
         self.policy.resolve_shot(shot_id, hit)
     }
 
+    /// Whether a real passively contacting weapon block owns a ready cadence.
+    pub fn contact_ready(&self, block_guid: u64) -> bool {
+        self.weapons
+            .iter()
+            .find(|weapon| weapon.block_guid == block_guid)
+            .and_then(|weapon| self.weapon_groups.get(&weapon.block_type))
+            .is_some_and(|group| group.cooldown_ticks == 0)
+    }
+
+    /// Consume the same per-block-type cadence used by active fire after a
+    /// passive contact has actually settled damage.
+    pub fn consume_contact_cooldown(&mut self, block_guid: u64) -> bool {
+        let Some(block_type) = self
+            .weapons
+            .iter()
+            .find(|weapon| weapon.block_guid == block_guid)
+            .map(|weapon| weapon.block_type)
+        else {
+            return false;
+        };
+        let Some(group) = self.weapon_groups.get_mut(&block_type) else {
+            return false;
+        };
+        if group.cooldown_ticks != 0 {
+            return false;
+        }
+        if let Some(seconds) = group.cooldown_seconds
+            && seconds > 0.0
+            && self.motion.tick_dt > 0.0
+        {
+            group.cooldown_ticks = (seconds / self.motion.tick_dt).ceil() as u32;
+        }
+        true
+    }
+
     /// Confirm the main line actually started this tick's jet launch. The
     /// returned bridge carries the original block GUID, the scene-allocated
     /// force id and the native full-fuel state at the real consume ratio. The
@@ -1485,6 +1575,19 @@ impl BotActor {
         entry: BotRobotEntry,
         catalog: &crate::arena::combat::CombatCatalog,
     ) -> Result<Vec<Vec<u8>>, FieldError> {
+        let robot = self.robot_entry(entry)?;
+        let update = crate::arena_messages::update_tank_plan(
+            self.guid,
+            &self.plan,
+            self.mass,
+            TankUpdateSource::Init3,
+            catalog,
+            crate::blueprints::garage_mode(self.plan.id),
+        )?;
+        Ok(vec![robot, update])
+    }
+
+    pub(crate) fn robot_entry(&self, entry: BotRobotEntry) -> Result<Vec<u8>, FieldError> {
         let mut robot = wire::encode_message_id(540).expect("constant original message ID");
         robot.extend(fields::encode_u64(self.guid));
         robot.extend(fields::encode_string(&self.name)?);
@@ -1508,15 +1611,7 @@ impl BotActor {
                 robot.extend(fields::encode_u32(*color));
             }
         }
-        let update = crate::arena_messages::update_tank_plan(
-            self.guid,
-            &self.plan,
-            self.mass,
-            TankUpdateSource::Init3,
-            catalog,
-            crate::blueprints::garage_mode(self.plan.id),
-        )?;
-        Ok(vec![robot, update])
+        Ok(robot)
     }
 
     /// Game108 body for the actor's current pose. The caller owns sequencing.
@@ -1595,19 +1690,18 @@ fn is_shield_block(block_type: u32) -> bool {
     matches!(block_type, 7020..=7022 | 1007020..=1007022)
 }
 
-/// Real projectile data for aim prediction. 4100/4101/4102 carry
-/// `muzzle_velocity: 150.0`; their catalog `flat_trajectory: 1` and null
-/// `custom_gravity` mean the client emitter runs without gravity. Mortar-family
-/// 4070/4071 keep their recovered `muzzle_velocity: 123.0` and
-/// `custom_gravity: 2110.0`.
+/// Scene-unit projectile data for aim prediction. The 4100 family's action
+/// force 150 and the mortar family's action force 123 are multiplied by the
+/// native tenfold scene scale. Their recovered gravity is applied without
+/// that distance conversion.
 fn projectile_spec(block_type: u32) -> Option<ProjectileSpec> {
     match block_type {
         4100..=4102 | 1004100..=1004102 => Some(ProjectileSpec {
-            speed: 150.0,
+            speed: 1_500.0,
             gravity: 0.0,
         }),
         4070 | 4071 | 1004070..=1004072 | 5004070 | 5004071 => Some(ProjectileSpec {
-            speed: 123.0,
+            speed: 1_230.0,
             gravity: 2110.0,
         }),
         _ => None,
@@ -1667,6 +1761,57 @@ fn pose_quaternion(yaw: f32, tilt: f32) -> [f32; 4] {
         -sin_yaw * sin_tilt,
         cos_yaw * cos_tilt,
     ]
+}
+
+fn normalize_quaternion([x, y, z, w]: [f32; 4]) -> [f32; 4] {
+    let norm = (x * x + y * y + z * z + w * w).sqrt();
+    if norm.is_finite() && norm > f32::EPSILON {
+        [x / norm, y / norm, z / norm, w / norm]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+fn quaternion_product(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+fn integrate_impact_rotation(
+    rotation: [f32; 4],
+    angular_velocity: [f32; 3],
+    dt: f32,
+) -> [f32; 4] {
+    let speed = angular_velocity
+        .iter()
+        .map(|value| value * value)
+        .sum::<f32>()
+        .sqrt();
+    if !speed.is_finite()
+        || speed <= f32::EPSILON
+        || !dt.is_finite()
+        || dt <= 0.0
+        || !rotation.iter().all(|value| value.is_finite())
+    {
+        return rotation;
+    }
+    let half_angle = speed * dt * 0.5;
+    let factor = half_angle.sin() / speed;
+    let delta = [
+        angular_velocity[0] * factor,
+        angular_velocity[1] * factor,
+        angular_velocity[2] * factor,
+        half_angle.cos(),
+    ];
+    normalize_quaternion(quaternion_product(delta, rotation))
+}
+
+fn compose_impact_rotation(impact: [f32; 4], body: [f32; 4]) -> [f32; 4] {
+    normalize_quaternion(quaternion_product(impact, body))
 }
 
 /// Heading of the rotated forward (+z) axis projected on the xz plane, so a

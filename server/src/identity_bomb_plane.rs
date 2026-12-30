@@ -133,7 +133,7 @@ impl IdentityCore {
                     self.broadcast_room(room_id, block_message(367, cast.block), Some(ticket))?;
                     continue;
                 }
-                if !room.bomb_planes.take_due(ticket, now) {
+                if !room.bomb_planes.due(ticket, now) {
                     continue;
                 }
                 let member = &room.members[&ticket];
@@ -147,8 +147,11 @@ impl IdentityCore {
                     // The plane can be active before the first native 3040.
                     continue;
                 };
-                let mut launched = Vec::with_capacity(2);
-                for shot in shots {
+                if !room.bomb_planes.take_due(ticket, now) {
+                    continue;
+                }
+                let mut launched = Vec::with_capacity(cast.socket_count);
+                for shot in shots.into_iter().take(cast.socket_count) {
                     if (shot.muzzle_speed, shot.max_distance) != (500.0, 500.0) {
                         eprintln!(
                             "terminal salute has unsupported kinematics for weapon {} barrel {}",

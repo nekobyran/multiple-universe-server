@@ -4,7 +4,7 @@
 //! arena lifecycle without editing the arena implementation. Every delivery is
 //! addressed to a player GUID and stays inside the requested room.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use crate::live_snapshot::{ChatEvent, MuteRegistry};
@@ -43,6 +43,16 @@ impl ArenaMember {
 struct Room {
     members: BTreeMap<u64, ArenaMember>,
     blocked: BTreeMap<u64, BTreeSet<u64>>,
+    history_subscribers: BTreeSet<u64>,
+    history: VecDeque<RoomMessage>,
+    restricted_items: BTreeSet<u64>,
+}
+
+struct RoomMessage {
+    id: String,
+    sender: u64,
+    content: String,
+    recipients: BTreeSet<u64>,
 }
 
 #[derive(Default)]
@@ -51,6 +61,7 @@ pub struct ArenaChat {
     mutes: Option<std::sync::Arc<MuteRegistry>>,
     penalties: Option<std::sync::Arc<PenaltyGate>>,
     chat_events: Vec<ChatEvent>,
+    next_message_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,17 +139,30 @@ impl ArenaChat {
     }
 
     pub fn leave(&mut self, room_id: u64, guid: u64) {
+        self.leave_preserving_items(room_id, guid, false);
+    }
+
+    pub(crate) fn leave_preserving_items(&mut self, room_id: u64, guid: u64, preserve: bool) {
         let Some(room) = self.rooms.get_mut(&room_id) else {
             return;
         };
         room.members.remove(&guid);
+        room.history_subscribers.remove(&guid);
         room.blocked.remove(&guid);
         for blocked in room.blocked.values_mut() {
             blocked.remove(&guid);
         }
-        if room.members.is_empty() {
+        if room.members.is_empty() && (!preserve || room.restricted_items.is_empty()) {
             self.rooms.remove(&room_id);
         }
+    }
+
+    pub(crate) fn forget_room(&mut self, room_id: u64) {
+        self.rooms.remove(&room_id);
+    }
+
+    pub(crate) fn prune_empty_rooms(&mut self, mut exists: impl FnMut(u64) -> bool) {
+        self.rooms.retain(|id, room| !room.members.is_empty() || exists(*id));
     }
 
     pub fn members(&self, room_id: u64) -> Vec<u64> {
@@ -146,6 +170,36 @@ impl ArenaChat {
             .get(&room_id)
             .map(|room| room.members.keys().copied().collect())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn recipient_blocks_sender(&self, room_id: u64, recipient: u64, sender: u64) -> bool {
+        self.rooms.get(&room_id)
+            .and_then(|room| room.blocked.get(&recipient))
+            .is_some_and(|blocked| blocked.contains(&sender))
+    }
+
+    pub(crate) fn subscribe_history(&mut self, room_id: u64, guid: u64) {
+        if let Some(room) = self.rooms.get_mut(&room_id)
+            && room.members.contains_key(&guid)
+        {
+            room.history_subscribers.insert(guid);
+        }
+    }
+
+    pub(crate) fn restrict_item(&mut self, room_id: u64, item: u64) -> bool {
+        let Some(room) = self.rooms.get_mut(&room_id) else { return false };
+        room.restricted_items.insert(item);
+        true
+    }
+
+    pub(crate) fn is_restricted_item(&self, room_id: u64, item: u64) -> bool {
+        self.rooms.get(&room_id).is_some_and(|room| room.restricted_items.contains(&item))
+    }
+
+    pub(crate) fn report_message(&self, room_id: u64, reporter: u64, target: u64, id: &str) -> Option<String> {
+        self.rooms.get(&room_id)?.history.iter()
+            .find(|message| message.id == id && message.sender == target && message.recipients.contains(&reporter))
+            .map(|message| message.content.clone())
     }
 
     pub fn handle(
@@ -193,6 +247,9 @@ impl ArenaChat {
         if let Some(seconds) = self.muted_seconds(guid, now) {
             return Err(ArenaChatError::Muted(seconds));
         }
+        if msg.starts_with('/') {
+            return Self::command(room, sender, request.channel, &request.language, &msg);
+        }
         let info = CombatChatInfo {
             channel: u32::from(request.channel),
             language: request.language,
@@ -217,6 +274,7 @@ impl ArenaChat {
             })
             .map(|member| member.guid)
             .collect();
+        let sender_name = sender.name.clone();
         self.chat_events.push(ChatEvent::new(
             if request.channel == CHANNEL_SCENE_TEAM {
                 "scene_team"
@@ -225,16 +283,75 @@ impl ArenaChat {
             },
             Some(room_id),
             guid,
-            sender.name.clone(),
+            sender_name.clone(),
             None,
             info.msg.clone(),
             now,
             "public",
         ));
-        Ok(recipients
-            .into_iter()
-            .map(|recipient| Outbound::new(recipient, body.clone()))
-            .collect())
+        let mut output: Vec<_> = recipients.iter()
+            .map(|recipient| Outbound::new(*recipient, body.clone()))
+            .collect();
+        self.next_message_id = self.next_message_id.wrapping_add(1);
+        let message_id = format!("{now}-{guid}-{}", self.next_message_id);
+        let room = self.rooms.get_mut(&room_id).ok_or(ArenaChatError::NotInRoom)?;
+        room.history.push_back(RoomMessage {
+            id: message_id.clone(), sender: guid, content: info.msg.clone(),
+            recipients: recipients.iter().copied().collect(),
+        });
+        if room.history.len() > 200 { room.history.pop_front(); }
+        let event = serde_json::json!({"__astracraft_private__": {
+            "event":"online_room_chat", "room_id":room_id.to_string(), "message_id":message_id,
+            "from":guid.to_string(), "name":sender_name, "message":info.msg,
+            "channel":request.channel,
+        }}).to_string();
+        let event_body = messages::encode_player_data(&event).map_err(|_| ArenaChatError::Malformed)?;
+        for recipient in recipients {
+            if room.history_subscribers.contains(&recipient) {
+                output.push(Outbound::new(recipient, event_body.clone()));
+            }
+        }
+        Ok(output)
+    }
+
+    fn command(
+        room: &Room,
+        sender: &ArenaMember,
+        channel: u8,
+        language: &str,
+        text: &str,
+    ) -> Result<Vec<Outbound>, ArenaChatError> {
+        let reply = |message: String, to: u64, name: &str| {
+            let info = CombatChatInfo {
+                channel: u32::from(channel),
+                language: language.to_owned(),
+                msg_type: 0,
+                src_id: sender.guid,
+                src_name: name.to_owned(),
+                msg: message,
+                voice_key: String::new(),
+                extra_data: String::new(),
+            };
+            messages::encode_combat_chat(&info)
+                .map(|body| Outbound::new(to, body))
+                .map_err(|_| ArenaChatError::Malformed)
+        };
+        let mut parts = text.splitn(3, char::is_whitespace);
+        let command = parts.next().unwrap_or("");
+        if command == "/help" {
+            return Ok(vec![reply(
+                "命令：/help，/w 名称或#编号 内容。同名时请从成员列表选择。".to_owned(),
+                sender.guid,
+                "房间服务",
+            )?]);
+        }
+        if command != "/w" {
+            return Ok(vec![reply("未知命令，请输入 /help".to_owned(), sender.guid, "房间服务")?]);
+        }
+        // The chat roster can outlive the connection during reconnect. Use the
+        // authenticated room operation, which checks the live session and blocks.
+        let _ = room;
+        Ok(vec![reply("请使用房间成员面板发送私聊".to_owned(), sender.guid, "房间服务")?])
     }
 
     fn block(

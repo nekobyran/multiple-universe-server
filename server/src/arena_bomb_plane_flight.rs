@@ -1,9 +1,10 @@
 //! Server-side finite flight for an admitted 1204070/2013030 emission.
 //!
-//! Speed 500 is from the static emitter. The 5000-unit maximum is a private
-//! compatibility rule derived from a 500-cell candidate, not a measured
-//! native trajectory. Each room tick sweeps only the distance actually flown.
-//! The source branch uses a line, not the radius from the trigger branch.
+//! `combat_scene.create_bullet_raycast_without_sfx` multiplies the action's
+//! `muzzle_velocity=500` by `BLOCK_SIZE`, so the initial speed is 5000 scene
+//! units/s. The same conversion applies to the action's 500-unit range. Each
+//! room tick sweeps only the distance actually flown. The source branch uses
+//! a line, not the radius from the trigger branch.
 //! Vehicle cells use the existing server's 10-unit block proxy. Scene and
 //! builder shapes reuse the installed Parry library (Apache-2.0),
 //! <https://github.com/dimforge/parry/blob/master/crates/parry3d/examples/solid_ray_cast3d.rs>.
@@ -24,7 +25,7 @@ use crate::arena_infinite::ArenaPhase;
 use crate::arena_skills::{PlacedKind, PlacedSkills};
 use crate::client_gameplay::ClientSnapshot;
 
-const SPEED: f64 = 500.0;
+const SPEED: f64 = 5_000.0;
 const MAX_DISTANCE: f32 = 5000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +51,7 @@ pub(crate) struct FlightTick {
 pub(crate) struct BombPlaneFlight {
     pub owner: u64,
     pub weapon_type: u32,
+    emitter_type: u32,
     pub source_block: u64,
     origin: [f32; 3],
     position: [f32; 3],
@@ -109,13 +111,6 @@ pub(crate) fn hostile(
 ) -> bool {
     if !hitscan::targetable_enemy(room, owner, target)
         || room.has_spec_perm_at(target, crate::combat_status::COMBAT_SPEC_IMMUTE, now)
-    {
-        return false;
-    }
-    if room.is_creative()
-        && !room
-            .creative_duels
-            .contains(&(owner.min(target), owner.max(target)))
     {
         return false;
     }
@@ -270,7 +265,6 @@ impl BombPlaneFlight {
     ) -> Option<Self> {
         if owner == 0
             || source_block == 0
-            || !matches!(weapon_type, 1204070 | 2013030)
             || !muzzle
                 .iter()
                 .chain(direction.iter())
@@ -289,6 +283,7 @@ impl BombPlaneFlight {
         Some(Self {
             owner,
             weapon_type,
+            emitter_type: super::bomb_plane::emitter_type(weapon_type)?,
             source_block,
             origin: muzzle,
             position: muzzle,
@@ -466,11 +461,11 @@ impl BombPlaneFlight {
         };
         self.finished = true;
         let mut output = self.output(None);
-        let Some(damage) = catalog.weapon_damage(self.weapon_type) else {
+        let Some(damage) = catalog.weapon_damage(self.emitter_type) else {
             output.issue = Some(FlightIssue::MissingDamage);
             return output;
         };
-        let action = format!("damage_{}", self.weapon_type);
+        let action = format!("damage_{}", self.emitter_type);
         let break_core = !room
             .infinite
             .as_ref()

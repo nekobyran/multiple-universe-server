@@ -1,7 +1,7 @@
 //! Original-protocol TCP body stream cipher.
 //!
 //! Recovered from the reviewed original ARM64 client (see
-                                                                                 //! the key initializes a persistent RC4 state, and only the frame body is
+                                                                                  //! the key initializes a persistent RC4 state, and only the frame body is
 //! encrypted while the header stays clear. Send and receive each hold their own
 //! state derived from the same seed.
 //!

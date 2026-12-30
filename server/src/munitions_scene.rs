@@ -472,16 +472,18 @@ impl TankColliders {
             .map_or_else(|| length(sub(self.position, point)), |(_, distance)| distance)
     }
 
+    pub(crate) fn block_surface_distance(&self, block: &BlockCollider, point: Vec3) -> f32 {
+        let local = rotate_inverse(self.rotation, sub(point, block.center));
+        let dx = (local[0].abs() - block.half_extents[0]).max(0.0);
+        let dy = (local[1].abs() - block.half_extents[1]).max(0.0);
+        let dz = (local[2].abs() - block.half_extents[2]).max(0.0);
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+
     pub(crate) fn nearest_block_distance(&self, point: Vec3) -> Option<(u64, f32)> {
         self.blocks
             .iter()
-            .map(|block| {
-                let local = rotate_inverse(self.rotation, sub(point, block.center));
-                let dx = (local[0].abs() - block.half_extents[0]).max(0.0);
-                let dy = (local[1].abs() - block.half_extents[1]).max(0.0);
-                let dz = (local[2].abs() - block.half_extents[2]).max(0.0);
-                (block.block, (dx * dx + dy * dy + dz * dz).sqrt())
-            })
+            .map(|block| (block.block, self.block_surface_distance(block, point)))
             .min_by(|(a_hash, a), (b_hash, b)| a.total_cmp(b).then_with(|| a_hash.cmp(b_hash)))
     }
 }

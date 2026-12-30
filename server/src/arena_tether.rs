@@ -1,7 +1,7 @@
 //! Room-owned, scene-only tether for the private server.
 //!
-//! The projectile speed, range conversion, pull strength and pulse timing below
-//! are private-server rules. They are not recovered original-server physics.
+//! The 4090 free-flight velocity is measured from the editor capture. Pull
+//! strength and pulse timing remain private-server rules.
 //! The caller validates the equipped skill, muzzle, participation and cooldown
 //! before committing a cast. Only the owning member receives 390/391.
 
@@ -20,9 +20,18 @@ const PULL_FORCE: f32 = 12_000.0;
 const STOP_DISTANCE: f32 = 10.0;
 const FORCE_FRAMES: u32 = 15;
 const FORCE_DURATION: Duration = Duration::from_millis(500);
-const MAX_PULL_TIME: Duration = Duration::from_secs(4);
+const DEFAULT_PULL_TIME: Duration = Duration::from_secs(4);
 const MAX_SHOT_TIME: Duration = Duration::from_secs(10);
 const LATE_ACK_GRACE: Duration = Duration::from_secs(2);
+
+fn pull_window(weapon: u32, distance: f32) -> Duration {
+    if weapon != 4090 {
+        return DEFAULT_PULL_TIME;
+    }
+    // Private estimate from 64 matched 4090 impacts, not a recovered constant.
+    // Theil-Sen fit in milliseconds; see mu-4090-phases-20261216.csv.
+    Duration::from_millis((484.26 + 0.65138 * distance).round() as u64)
+}
 
 #[derive(Clone)]
 pub(crate) struct TetherCast {
@@ -63,6 +72,8 @@ pub(crate) struct TargetedFrame {
 
 #[derive(Default)]
 pub(crate) struct TetherFrames {
+    /// Natural completion only. Cancels and owner departure have separate paths.
+    pub completed: Vec<(MemberId, u64)>,
     /// Emitter and impact presentation for entered room members.
     pub broadcast: Vec<Vec<u8>>,
     /// Forces and stops for exactly the affected member.
@@ -73,12 +84,14 @@ pub(crate) struct TetherFrames {
 
 struct Pulse {
     id: u32,
+    frames: u32,
     begin_frame: Option<u32>,
     acknowledged_at: Option<Instant>,
 }
 
 struct PendingStop {
     owner: MemberId,
+    frames: u32,
     stop_frame: u32,
     discard_at: Instant,
 }
@@ -321,9 +334,14 @@ impl RoomTethers {
                 continue;
             }
             if !shot.attached {
-                let travelled = (now.saturating_duration_since(shot.created_at).as_secs_f32()
-                    * shot.projectile_speed)
-                    .min(shot.distance);
+                let elapsed = now.saturating_duration_since(shot.created_at).as_secs_f32();
+                let (distance, speed) = if shot.weapon_type == 4090 {
+                    // 46 of 47 moving pose pairs retain 149/150 per 30 Hz step.
+                    crate::munitions::damped_flight(shot.projectile_speed, 0.2, elapsed)
+                } else {
+                    (shot.projectile_speed * elapsed, shot.projectile_speed)
+                };
+                let travelled = distance.min(shot.distance);
                 let arrived = travelled >= shot.distance;
                 shot.frame_cnt = shot.frame_cnt.wrapping_add(1);
                 let emitter_pose = ClientSnapshot {
@@ -335,7 +353,7 @@ impl RoomTethers {
                     velocity: if arrived {
                         [0.0; 3]
                     } else {
-                        shot.direction.map(|v| v * shot.projectile_speed)
+                        shot.direction.map(|v| v * speed)
                     },
                     angular_velocity: [0.0; 3],
                     grounded: 0,
@@ -350,7 +368,7 @@ impl RoomTethers {
                     if let Some(impact) = shot.impact_frame.take() {
                         output.broadcast.push(impact);
                         shot.attached = true;
-                        shot.pull_until = Some(now + MAX_PULL_TIME);
+                        shot.pull_until = Some(now + pull_window(shot.weapon_type, shot.distance));
                     } else {
                         self.finish(shot, now, Some(pose.frame_cnt), &mut output);
                         continue;
@@ -382,6 +400,7 @@ impl RoomTethers {
                             pulse.id,
                             begin,
                             pose.frame_cnt,
+                            pulse.frames,
                         ));
                     }
                 }
@@ -400,6 +419,12 @@ impl RoomTethers {
                     };
                     let force_id = *next_force_id;
                     *next_force_id = next;
+                    // Bound the last pulse even if the acknowledgement arrives
+                    // after expiry. Game391 must refer to this exact window.
+                    let frames = shot.pull_until.map_or(FORCE_FRAMES, |end| {
+                        let remaining = end.saturating_duration_since(now).as_secs_f32();
+                        ((remaining * 30.0).ceil() as u32).clamp(1, FORCE_FRAMES)
+                    });
                     output.targeted.push(TargetedFrame {
                         owner: shot.owner,
                         body: arena_messages::add_server_continuous_force(
@@ -407,11 +432,12 @@ impl RoomTethers {
                             local,
                             [0.0; 3],
                             0,
-                            FORCE_FRAMES,
+                            frames,
                         ),
                     });
                     shot.pulse = Some(Pulse {
                         id: force_id,
+                        frames,
                         begin_frame: None,
                         acknowledged_at: None,
                     });
@@ -445,7 +471,7 @@ impl RoomTethers {
                 .expect("pending stop was just found");
             output
                 .targeted
-                .push(stop_frame(owner, force_id, frame_cnt, pending.stop_frame));
+                .push(stop_frame(owner, force_id, frame_cnt, pending.stop_frame, pending.frames));
             return output;
         }
         for shot in self.shots.values_mut().filter(|shot| shot.owner == owner) {
@@ -471,7 +497,7 @@ impl RoomTethers {
     ) -> TetherFrames {
         let mut output = TetherFrames::default();
         if let Some(shot) = self.shots.remove(&(owner, block_guid)) {
-            self.finish(shot, now, Some(frame_cnt), &mut output);
+            self.release(shot, now, Some(frame_cnt), &mut output);
         }
         output
     }
@@ -492,13 +518,26 @@ impl RoomTethers {
             .collect();
         for key in keys {
             if let Some(shot) = self.shots.remove(&key) {
-                self.finish(shot, now, Some(frame_cnt), &mut output);
+                self.release(shot, now, Some(frame_cnt), &mut output);
             }
         }
         output
     }
 
     fn finish(
+        &mut self,
+        shot: Tether,
+        now: Instant,
+        frame_cnt: Option<u32>,
+        output: &mut TetherFrames,
+    ) {
+        if frame_cnt.is_some() && matches!(shot.weapon_type, 1021 | 4090..=4092) {
+            output.completed.push((shot.owner, shot.block_guid));
+        }
+        self.release(shot, now, frame_cnt, output);
+    }
+
+    fn release(
         &mut self,
         mut shot: Tether,
         now: Instant,
@@ -510,12 +549,13 @@ impl RoomTethers {
             if let Some(begin) = pulse.begin_frame {
                 output
                     .targeted
-                    .push(stop_frame(shot.owner, pulse.id, begin, stopped));
+                    .push(stop_frame(shot.owner, pulse.id, begin, stopped, pulse.frames));
             } else {
                 self.pending_stops.insert(
                     pulse.id,
                     PendingStop {
                         owner: shot.owner,
+                        frames: pulse.frames,
                         stop_frame: stopped,
                         discard_at: now + LATE_ACK_GRACE,
                     },
@@ -535,8 +575,8 @@ impl RoomTethers {
     }
 }
 
-fn stop_frame(owner: MemberId, force_id: u32, begin_frame: u32, stopped: u32) -> TargetedFrame {
-    let end_frame = begin_frame.saturating_add(FORCE_FRAMES);
+fn stop_frame(owner: MemberId, force_id: u32, begin_frame: u32, stopped: u32, frames: u32) -> TargetedFrame {
+    let end_frame = begin_frame.saturating_add(frames);
     TargetedFrame {
         owner,
         body: arena_messages::del_server_continuous_force(

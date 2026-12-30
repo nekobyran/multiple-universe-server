@@ -574,10 +574,6 @@ fn live_bomb_in_room(
 
 fn hostile_to_owner(room: &ArenaRoom, attacker: u64, owner: u64) -> bool {
     combat::hitscan::targetable_enemy(room, attacker, owner)
-        && (!room.is_creative()
-            || room
-                .creative_duels
-                .contains(&(attacker.min(owner), attacker.max(owner))))
 }
 
 fn owner_present(

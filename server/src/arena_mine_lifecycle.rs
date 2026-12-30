@@ -20,6 +20,9 @@ const DETECTION_RADIUS: f32 = 12.0;
 /// entities. `weapon_type` is the actual resolved weapon row, not the block id.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MineLanding {
+    pub block_guid: u64,
+    pub block_hash: u32,
+    pub skin: u32,
     pub scene_id: u64,
     pub projectile_guid: u64,
     pub indicator_guid: u64,
@@ -44,7 +47,7 @@ pub(crate) enum MineTarget {
 }
 
 impl MineTarget {
-    fn guid(self) -> u64 {
+    pub(crate) fn guid(self) -> u64 {
         match self {
             Self::Player { guid, .. } | Self::Robot { guid, .. } => guid,
         }
@@ -90,6 +93,18 @@ pub(crate) struct RoomMines {
     mines: BTreeMap<u64, MineState>,
 }
 
+pub(crate) fn eligible(room: &ArenaRoom, owner: u64, guid: u64, now: Instant) -> bool {
+    let robot = room.bots.actor(guid).is_some();
+    let protected = if robot {
+        room.bots.is_protected(guid)
+    } else {
+        room.members.values()
+            .find(|member| member.player.id.get() as u64 == guid)
+            .is_none_or(|member| member.protected_until.is_some_and(|until| now < until))
+    };
+    !protected && hostile(room, owner, guid, robot, now)
+}
+
 fn nearest_enemy(
     room: &ArenaRoom,
     tanks: &[TankColliders],
@@ -100,15 +115,7 @@ fn nearest_enemy(
     for tank in tanks {
         let guid = tank.player;
         let robot = room.bots.actor(guid).is_some();
-        let protected = if robot {
-            room.bots.is_protected(guid)
-        } else {
-            room.members
-                .values()
-                .find(|member| member.player.id.get() as u64 == guid)
-                .is_none_or(|member| member.protected_until.is_some_and(|until| now < until))
-        };
-        if protected || !hostile(room, landing.owner, guid, robot, now) {
+        if !eligible(room, landing.owner, guid, now) {
             continue;
         }
         let Some((block, distance)) = tank.nearest_block_distance(landing.position) else {

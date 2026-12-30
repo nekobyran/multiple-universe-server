@@ -14,8 +14,8 @@
 use std::time::Duration;
 
 use crate::arena::combat::{
-    CombatCatalog, EquipmentControl, EquippedWeapon, emp_trap, grid_position_key, mines, quantum,
-    shock, skill_emitter::SkillEmitter,
+    CombatCatalog, EquipmentControl, EquippedWeapon, balloon_bomb, emp_trap, grid_position_key,
+    mines, quantum, shock, skill_emitter::SkillEmitter,
 };
 use crate::arena::volley;
 use crate::arena_bots::{BotActor, BotFireIntent};
@@ -31,13 +31,21 @@ use crate::munitions::{MunitionOrigin, SceneSweep};
 pub(crate) enum BotSkillFamily {
     Quantum,
     Shock,
+    Flash,
+    Detector,
+    Balloon,
+    Guide,
+    AirDefence,
     Mine,
+    Emp,
     VentureEmp,
 }
 
 pub(crate) struct BotSkillLaunch {
+    pub(crate) mine_shot: Option<volley::LauncherShot>,
     pub(crate) family: BotSkillFamily,
     pub(crate) block_type: u32,
+    pub(crate) block_hash: u32,
     pub(crate) emitter: SkillEmitter,
     pub(crate) frames: [Vec<u8>; 2],
 }
@@ -68,6 +76,37 @@ pub(crate) fn classify(block_type: u32, weapon: &EquippedWeapon) -> Option<BotSk
         Some("skill_shock_bomb") if shock::manages(weapon.weapon_type_id) => {
             Some(BotSkillFamily::Shock)
         }
+        Some("skill_flash_bomb")
+            if crate::identity::identity_flash::manages(weapon.weapon_type_id) =>
+        {
+            Some(BotSkillFamily::Flash)
+        }
+        Some("skill_detector")
+            if crate::identity_detector_flight::manages(weapon.weapon_type_id) =>
+        {
+            Some(BotSkillFamily::Detector)
+        }
+        Some("skill_gracity_bomb" | "skill_gravity_bomb")
+            if balloon_bomb::manages(block_type, weapon.weapon_type_id) =>
+        {
+            Some(BotSkillFamily::Balloon)
+        }
+        Some("skill_guide_missile")
+            if crate::identity::identity_guide_3604010::manages(
+                block_type,
+                weapon.weapon_type_id,
+            ) =>
+        {
+            Some(BotSkillFamily::Guide)
+        }
+        Some("skill_air_defense_artillery")
+            if crate::identity::identity_airdefence::manages(
+                block_type,
+                weapon.weapon_type_id,
+            ) =>
+        {
+            Some(BotSkillFamily::AirDefence)
+        }
         Some("skill_minelayer") if mines::manages(weapon.weapon_type_id) => {
             Some(BotSkillFamily::Mine)
         }
@@ -75,6 +114,9 @@ pub(crate) fn classify(block_type: u32, weapon: &EquippedWeapon) -> Option<BotSk
             if emp_trap::venture::manages(block_type, weapon.weapon_type_id) =>
         {
             Some(BotSkillFamily::VentureEmp)
+        }
+        Some("skill_emp_trap") if emp_trap::manages(block_type, weapon.weapon_type_id) => {
+            Some(BotSkillFamily::Emp)
         }
         _ => None,
     }
@@ -115,18 +157,27 @@ fn mine_direction(
     let bounds = geometry.known_bounds();
     let probe_y = muzzle[1].max(aim[1]).min(bounds.max[1]);
     let drop = (muzzle[1] - bounds.min[1]).max(0.0);
-    // Even a vertical full-speed launch cannot remain within the known
-    // vertical domain longer than this, absent an earlier collision.
-    let horizon = (spec.speed + (spec.speed * spec.speed + 2.0 * spec.gravity * drop).sqrt())
-        / spec.gravity
-        + crate::arena::BOT_TICK_SECONDS;
-    let horizon = if spec.lifetime > 0.0 {
-        horizon.min(spec.lifetime)
-    } else {
-        horizon
-    };
     let tick = crate::arena::BOT_TICK_SECONDS;
-    let max_ticks = (horizon / tick).ceil().max(1.0) as usize;
+    // At step n displacement is launch_velocity * travel + vertical_fall.
+    // Advance both coefficients in the same order as MortarArc, once per aim.
+    let retain = 1.0 - spec.drag * tick;
+    let (mut speed_factor, mut fall_speed) = (1.0, 0.0);
+    let (mut travel, mut fall) = (0.0, 0.0);
+    let mut samples = Vec::new();
+    loop {
+        speed_factor *= retain;
+        fall_speed = (fall_speed - spec.gravity * tick) * retain;
+        travel += speed_factor * tick;
+        fall += fall_speed * tick;
+        samples.push((travel, fall));
+        if spec.speed * travel + fall < -drop
+            || (spec.lifetime > 0.0 && samples.len() as f32 * tick >= spec.lifetime)
+        {
+            break;
+        }
+    }
+    let max_ticks = samples.len();
+    let horizon = max_ticks as f32 * tick;
     let maximum = horizontal.min(aim_distance);
     let divisions = (maximum / (volley::BLOCK_SIZE * 0.5)).ceil().max(1.0) as usize;
     let tolerance = volley::BLOCK_SIZE * 0.5;
@@ -141,10 +192,10 @@ fn mine_direction(
         let point = [x, y, z];
         let delta = std::array::from_fn::<_, 3, _>(|axis| point[axis] - muzzle[axis]);
         let required = |steps: usize| {
-            let time = steps as f32 * tick;
+            let (time, fall) = samples[steps - 1];
             [
                 delta[0] / time,
-                delta[1] / time + spec.gravity * (time + tick) * 0.5,
+                (delta[1] - fall) / time,
                 delta[2] / time,
             ]
         };
@@ -255,16 +306,21 @@ pub(crate) fn prepare(
         .get(action_id)
         .ok_or(BotSkillError::MissingEmitter)?;
     if action.get("template").and_then(serde_json::Value::as_str) != Some("emit")
-        || action
+        || (action
             .get("client_perform")
             .and_then(serde_json::Value::as_u64)
             != Some(0)
+            && !matches!(
+                family,
+                BotSkillFamily::Balloon | BotSkillFamily::AirDefence
+            ))
     {
         return Err(BotSkillError::MissingEmitter);
     }
-    let speed = weapon
-        .config
-        .muzzle_velocity
+    let speed = action
+        .get("force")
+        .and_then(serde_json::Value::as_f64)
+        .map(|force| force as f32 * volley::BLOCK_SIZE)
         .filter(|speed| speed.is_finite() && *speed > 0.0)
         .ok_or(BotSkillError::InvalidSpeed)?;
     let direction = if family == BotSkillFamily::Mine {
@@ -276,6 +332,7 @@ pub(crate) fn prepare(
         let distance = weapon
             .config
             .max_distance
+            .map(|value| value * crate::arena::volley::BLOCK_SIZE)
             .ok_or(BotSkillError::InvalidAim)?;
         // Team is irrelevant for this private planning probe: the mine flight
         // spec collides with all teams, and `scene` already excludes its owner.
@@ -305,6 +362,7 @@ pub(crate) fn prepare(
     };
     let guid = crate::world::next_entity_guid();
     let skin = crate::arena_skills::block_skin_type(actor.blueprint(), block.id);
+    let block_hash = grid;
     let pose = ClientSnapshot {
         frame_cnt: snapshot.frame_cnt,
         pos: position,
@@ -314,7 +372,12 @@ pub(crate) fn prepare(
         grounded: 0,
         in_contact: 0,
     };
-    let extra = volley::player_emitter_extra(None);
+    let mine_shot = (family == BotSkillFamily::Mine).then(|| volley::LauncherShot::new(
+        block.block_type, weapon.weapon_type_id, block_hash, position, 0, position,
+        direction, skin, None,
+    ));
+    let extra = mine_shot.as_ref().map(volley::LauncherShot::body_extra)
+        .unwrap_or_else(|| volley::player_emitter_extra(None));
     let create = arena_messages::create_emitter(&EmitterCreate {
         guid,
         owner_id: actor.guid(),
@@ -329,8 +392,10 @@ pub(crate) fn prepare(
     })
     .map_err(BotSkillError::Encode)?;
     Ok(Some(BotSkillLaunch {
+        mine_shot,
         family,
         block_type: block.block_type,
+        block_hash,
         emitter: SkillEmitter {
             guid,
             owner: actor.guid(),

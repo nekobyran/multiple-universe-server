@@ -1,15 +1,17 @@
 //! Server-side 3511020 flash projectile and room-independent target selection.
 //!
-//! The catalog specifies speed 250, gravity 3000, travelled limit 500, and a
-//! ten-second emitter life. Ordinary contact names `persist_3511020`; timeout
+//! The emitted action specifies force 250, gravity 3000, range 500 cells and
+//! a ten-second life. The inherited `component_weapon._bullet_shoot` converts
+//! force and range to 2500 scene units/s and 5000 units. The flash row has no
+//! `inertia_scale`, so host inertia is zero. Ordinary contact names `persist_3511020`; timeout
 //! and range name sound, flash, search, and destroy. The catalog does not prove
 //! how `persist` reaches the search action or how `addbuff_3511020` is invoked.
 //!
 //! Private rules keep a contacted emitter still for 0.5 seconds, then flash;
 //! targets must be within 50 scene units and have unobstructed scene sight.
 //! Facing direction and health damage are not inferred. Flight reuses the
-//! existing fixed-step `MunitionEngine` and caller-supplied `SceneSweep`; that
-//! sweep is a centre-line approximation, not the recovered size-6 collider.
+//! existing fixed-step `MunitionEngine` and caller-supplied `SceneSweep`, with
+//! the recovered type-0 collider radius of 6 scene units.
 
 use std::time::Duration;
 
@@ -24,14 +26,17 @@ pub(crate) const FLASH_BUFF_SECONDS: f32 = 4.0;
 pub(crate) const FLASH_SPEC_PERMISSIONS: &[u8] = &[crate::combat_status::COMBAT_SPEC_LOCK_BAN];
 pub(crate) const PRIVATE_FLASH_RADIUS: f32 = 50.0;
 const PRIVATE_CONTACT_FUSE_SECONDS: f64 = 0.5;
+/// `emit_3511020.geom` is a type-0 body with `size = [6, 0, 0]`.
+pub(crate) const FLASH_COLLIDER_RADIUS: f32 = 6.0;
 
 pub(crate) fn flash_spec() -> MunitionSpec {
     MunitionSpec {
         kind: MunitionKind::MortarArc,
-        speed: 250.0,
+        speed: 2500.0,
         gravity: 3000.0,
-        max_range: 500.0,
+        max_range: 5000.0,
         lifetime: 10.0,
+        collision_radius: FLASH_COLLIDER_RADIUS,
         // Contact with any other tank matters even when it is not an enemy;
         // this flight module does not settle damage or select buff recipients.
         friendly_fire: true,

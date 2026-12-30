@@ -21,6 +21,7 @@ pub enum AccountRequest {
     UnlockProfile(u32),
     UnlockPainting(u32),
     UnlockColors(Vec<u32>),
+    SetTitle(u32),
     BuyBlock(u32),
     BuyShop { shop_type: u8, item_ids: Vec<u32> },
     SetCombatEmoji(String),
@@ -85,6 +86,7 @@ pub fn decode_account_request(
         4816 => AccountRequest::UnlockProfile(r.u32()?),
         4604 => AccountRequest::UnlockPainting(r.u32()?),
         4605 => AccountRequest::UnlockColors(r.u32_array()?),
+        5591 => AccountRequest::SetTitle(r.u32()?),
         5666 => AccountRequest::SetCombatEmoji(
             String::from_utf8(r.string()?).map_err(|_| AccountRequestError)?,
         ),
@@ -294,6 +296,37 @@ pub fn encode_combat_emoji_set(literal: &str) -> Result<Vec<u8>, FieldError> {
     let mut out = message(3643);
     out.extend(fields::encode_string(literal.as_bytes())?);
     Ok(out)
+}
+
+/// Full private-server title grants use the title manager's Python-literal map.
+pub fn encode_title_data(title_ids: &[u32]) -> Result<Vec<u8>, FieldError> {
+    let mut literal = String::from("{");
+    for (index, title_id) in title_ids.iter().enumerate() {
+        if index != 0 {
+            literal.push_str(", ");
+        }
+        literal.push_str(&format!(
+            "{title_id}: {{'init_date': 0, 'expired_date': 0, 'is_expired': 0}}"
+        ));
+    }
+    literal.push('}');
+    let mut out = message(3491);
+    out.extend(fields::encode_string(literal.as_bytes())?);
+    Ok(out)
+}
+
+pub fn encode_current_title(title_id: u32) -> Vec<u8> {
+    let mut out = message(3493);
+    out.extend(fields::encode_u32(title_id));
+    out
+}
+
+/// An empty point/grade snapshot also makes the client rebuild its collection
+/// ownership from the inventory pages already received.
+pub fn encode_collection_inventory_ready() -> Vec<u8> {
+    let mut out = message(3581);
+    out.extend_from_slice(&[0, 0, 0]);
+    out
 }
 
 fn message(id: u16) -> Vec<u8> {

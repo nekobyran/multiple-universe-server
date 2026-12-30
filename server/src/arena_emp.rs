@@ -1,7 +1,5 @@
 //! Presentation and the non-cancellable cast phase for the 4110 EMP family.
 
-use std::time::{Duration, Instant};
-
 use super::raycast::{pack, session, vector};
 use super::{
     ActionRecord, CombatCatalog, CombatError, EquippedWeapon, SkillConfig, grid_position_key,
@@ -13,27 +11,6 @@ const CAST_SFX: &str = "sfx_411001";
 
 pub(super) fn manages(config: &SkillConfig) -> bool {
     config.component() == Some("skill_emp")
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Phase {
-    pub(super) ends_at: Instant,
-    pub(super) cooldown: Duration,
-}
-
-impl Phase {
-    pub(super) fn from_cast(config: &SkillConfig, now: Instant) -> Option<Self> {
-        let cast = Duration::try_from_secs_f32(config.persist_time?).ok()?;
-        let cooldown = Duration::try_from_secs_f32(config.release_cooldown()?).ok()?;
-        Some(Self {
-            ends_at: now.checked_add(cast)?,
-            cooldown,
-        })
-    }
-
-    pub(super) fn ready_at(self) -> Option<Instant> {
-        self.ends_at.checked_add(self.cooldown)
-    }
 }
 
 pub(super) fn cast_presentation(

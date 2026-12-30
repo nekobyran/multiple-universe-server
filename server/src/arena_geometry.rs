@@ -111,30 +111,56 @@ pub fn blueprint_collision_bounds(
     plan: &crate::trial_messages::BlueprintData,
     rotation: [f32; 4],
 ) -> CollisionBounds {
-    let [x, y, z, w] = rotation;
-    let m = [
+    blueprint_collision_bounds_with_poses(plan, rotation, |_| None)
+}
+
+pub(crate) fn blueprint_collision_bounds_with_poses(
+    plan: &crate::trial_messages::BlueprintData,
+    rotation: [f32; 4],
+    mut pose: impl FnMut([i16; 3]) -> Option<([f32; 3], [f32; 4])>,
+) -> CollisionBounds {
+    fn matrix(rotation: [f32; 4]) -> [[f32; 3]; 3] {
+        let [x, y, z, w] = rotation;
         [
-            1.0 - 2.0 * (y * y + z * z),
-            2.0 * (x * y - z * w),
-            2.0 * (x * z + y * w),
-        ],
+            [
+                1.0 - 2.0 * (y * y + z * z),
+                2.0 * (x * y - z * w),
+                2.0 * (x * z + y * w),
+            ],
+            [
+                2.0 * (x * y + z * w),
+                1.0 - 2.0 * (x * x + z * z),
+                2.0 * (y * z - x * w),
+            ],
+            [
+                2.0 * (x * z - y * w),
+                2.0 * (y * z + x * w),
+                1.0 - 2.0 * (x * x + y * y),
+            ],
+        ]
+    }
+    fn product(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         [
-            2.0 * (x * y + z * w),
-            1.0 - 2.0 * (x * x + z * z),
-            2.0 * (y * z - x * w),
-        ],
-        [
-            2.0 * (x * z - y * w),
-            2.0 * (y * z + x * w),
-            1.0 - 2.0 * (x * x + y * y),
-        ],
-    ];
-    let half = m.map(|row| 5.0 * row.into_iter().map(f32::abs).sum::<f32>());
+            a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+            a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+            a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+            a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+        ]
+    }
+    let m = matrix(rotation);
+    let default_half = m.map(|row| 5.0 * row.into_iter().map(f32::abs).sum::<f32>());
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     for block in &plan.plan {
         if let Ok(grid) = <[i16; 3]>::try_from(block.position.as_slice()) {
-            let local = grid.map(|v| f32::from(v) * 10.0);
+            let (local, half) = match pose(grid) {
+                Some((position, delta)) => (
+                    position.map(|value| value * 10.0),
+                    matrix(product(rotation, delta))
+                        .map(|row| 5.0 * row.into_iter().map(f32::abs).sum::<f32>()),
+                ),
+                None => (grid.map(|v| f32::from(v) * 10.0), default_half),
+            };
             for axis in 0..3 {
                 let center = (0..3).map(|i| m[axis][i] * local[i]).sum::<f32>();
                 min[axis] = min[axis].min(center - half[axis]);
@@ -463,6 +489,10 @@ impl ArenaGeometry {
         self.known
     }
 
+    pub(crate) fn projectile_mesh(&self) -> &TriMesh {
+        &self.mesh
+    }
+
     /// Visibility of a finite segment. The direction is the complete segment
     /// displacement and time-of-impact is limited to 1, without a unit change.
     pub fn line_of_sight(&self, from: [f32; 3], to: [f32; 3]) -> Option<bool> {
@@ -484,6 +514,16 @@ impl ArenaGeometry {
         distance: f32,
         radius: f32,
     ) -> Option<f32> {
+        self.sphere_cast_contact(origin, direction, distance, radius).map(|(d, _)| d)
+    }
+
+    pub(crate) fn sphere_cast_contact(
+        &self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        distance: f32,
+        radius: f32,
+    ) -> Option<(f32, [f32; 3])> {
         let end = std::array::from_fn(|axis| origin[axis] + direction[axis] * distance);
         if !self.known.contains(origin) || !self.known.contains(end) {
             return None;
@@ -505,7 +545,7 @@ impl ArenaGeometry {
         )
         .ok()?;
         match hit {
-            None => Some(distance),
+            None => Some((distance, [0.0; 3])),
             Some(hit)
                 if matches!(
                     hit.status,
@@ -514,7 +554,7 @@ impl ArenaGeometry {
             {
                 None
             }
-            Some(hit) => Some(hit.time_of_impact as f32),
+            Some(hit) => Some((hit.time_of_impact as f32, hit.normal1.to_array().map(|x| x as f32))),
         }
     }
 
@@ -538,6 +578,63 @@ impl ArenaGeometry {
         let toi = self.mesh.cast_local_ray(&ray, drop, true)?;
         let surface = from[1] - toi as f32;
         surface.is_finite().then_some(surface)
+    }
+
+    /// Highest upward-facing model surface below `from`.
+    ///
+    /// Parry reports a ray hit normal facing the ray origin, so its sign does
+    /// not reveal whether the triangle itself is an upward floor or the
+    /// underside of overhead geometry. Classify the source triangle winding
+    /// and skip downward-facing layers while descending through the mesh.
+    pub fn upward_surface_under(&self, from: [f32; 3], min_normal_y: f32) -> Option<f32> {
+        if !from.iter().all(|value| value.is_finite())
+            || !min_normal_y.is_finite()
+            || min_normal_y <= 0.0
+            || min_normal_y > 1.0
+            || !self.known.contains(from)
+        {
+            return None;
+        }
+        let floor = f64::from(self.known.min[1]);
+        let mut ceiling = f64::from(from[1]);
+        if ceiling <= floor {
+            return None;
+        }
+        let x = f64::from(from[0]);
+        let z = f64::from(from[2]);
+        loop {
+            let drop = ceiling - floor;
+            if drop <= 1e-4 {
+                return None;
+            }
+            let ray = Ray::new(Vector::new(x, ceiling, z), Vector::new(0.0, -1.0, 0.0));
+            let hit = self
+                .mesh
+                .cast_local_ray_and_get_normal(&ray, drop, false)?;
+            let indices = *self.source_indices.get(hit.subshape as usize)?;
+            let a = self.source_vertices.get(indices[0] as usize)?;
+            let b = self.source_vertices.get(indices[1] as usize)?;
+            let c = self.source_vertices.get(indices[2] as usize)?;
+            let normal = [
+                (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]),
+                (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]),
+                (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]),
+            ];
+            let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+                .sqrt();
+            let surface = (ceiling - hit.time_of_impact) as f32;
+            if !length.is_finite() || length <= f32::EPSILON || !surface.is_finite() {
+                return None;
+            }
+            if normal[1] / length >= min_normal_y {
+                return Some(surface);
+            }
+            let next = f64::from(surface) - 0.01;
+            if next >= ceiling {
+                return None;
+            }
+            ceiling = next;
+        }
     }
 
     /// First scene surface along a finite ray, used to place a munition that

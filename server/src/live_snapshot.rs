@@ -1,4 +1,4 @@
-                                                             //!
+                                                              //!
 //! The arena tick owns the authoritative room data; this module only performs
 //! bounded file I/O, keeps the recent chat ring and applies administrator
 //! mutes. None of these operations may fail a game tick.

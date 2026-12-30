@@ -7,6 +7,8 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use argon2::Argon2;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
@@ -30,7 +32,8 @@ pub const ROGUE_ROOM_ID: u64 = 13;
 pub const LOAD_LIMIT: u32 = 100;
 pub const LOBBY_SCENE_ID: u64 = 357;
 pub const SOCIAL_PARTY_MATCH_TYPE: u16 = 3002;
-pub const SOCIAL_PARTY_SCENE: u16 = 204;
+pub const SOCIAL_PARTY_SCENE: u16 = 162;
+pub const ONLINE_ROOM_TTL_SECS: u64 = 120;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LobbyRoom {
@@ -70,6 +73,36 @@ pub struct LobbyRoomSnapshot {
     pub ban_type_ids: Vec<u32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnlineProviderState {
+    pub provider_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct OnlineRoomSummary {
+    pub room_id: u64,
+    pub mode: u16,
+    pub map_id: u64,
+    pub members: usize,
+    pub capacity: usize,
+    pub public: bool,
+    pub source: String,
+}
+
+fn random_token(prefix: &str) -> Result<String, PlayerStoreError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| PlayerStoreError::Random)?;
+    let mut token = String::with_capacity(prefix.len() + bytes.len() * 2);
+    token.push_str(prefix);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in bytes {
+        token.push(HEX[(byte >> 4) as usize] as char);
+        token.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(token)
+}
+
 fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -84,7 +117,17 @@ fn normalize_room_settings(
     match_type: u16,
     settings: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let mut normalized = settings.to_vec();
+    let locked = settings
+        .iter()
+        .any(|(key, value)| key == "password_hash" && !value.is_empty());
+    let mut normalized: Vec<_> = settings
+        .iter()
+        .filter(|(key, _)| !key.starts_with("password_"))
+        .cloned()
+        .collect();
+    if locked {
+        normalized.push(("password_required".to_owned(), "1".to_owned()));
+    }
     if match_type != 602 {
         return normalized;
     }
@@ -99,6 +142,14 @@ fn normalize_room_settings(
         normalized.push(("enable_ob".to_string(), "normal".to_string()));
     }
     normalized
+}
+
+fn custom_mode_name(match_type: u16) -> &'static str {
+    if match_type == crate::identity::modes::race::RACE_CUSTOM_MATCH_TYPE {
+        "竞速"
+    } else {
+        "占点"
+    }
 }
 
 /// Built-in rooms. Every room has no player-count cap so anyone can join; the
@@ -175,6 +226,70 @@ pub struct LobbyStore {
 }
 
 impl LobbyStore {
+    /// Replace the owner-editable room settings while preserving the password
+    /// verifier and the internal selected-circuit key. Race settings therefore
+    /// cannot overwrite or clear the independent password work.
+    pub fn replace_custom_room_settings(
+        &self,
+        room_id: u64,
+        owner: PlayerId,
+        match_type: u16,
+        room_settings: &[(String, String)],
+    ) -> Result<bool, PlayerStoreError> {
+        let stored: Option<(i64, i64, String)> = self
+            .connection
+            .query_row(
+                "SELECT owner_id, match_type, room_settings FROM lobby_custom_rooms
+                 WHERE room_id = ?1 AND match_type <> 0",
+                params![room_id as i64],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(PlayerStoreError::Storage)?;
+        let Some((owner_id, stored_match_type, stored_settings)) = stored else {
+            return Ok(false);
+        };
+        if owner_id != owner.get() || stored_match_type != i64::from(match_type) {
+            return Ok(false);
+        }
+        let current = serde_json::from_str::<Vec<(String, String)>>(&stored_settings)
+            .map_err(|_| PlayerStoreError::Storage(rusqlite::Error::InvalidQuery))?;
+        let mut merged: Vec<_> = room_settings
+            .iter()
+            .filter(|(key, _)| !key.starts_with("password_"))
+            .cloned()
+            .collect();
+        merged.extend(
+            current
+                .iter()
+                .filter(|(key, _)| key.starts_with("password_"))
+                .cloned(),
+        );
+        if !merged
+            .iter()
+            .any(|(key, _)| key == crate::identity::modes::race::RACE_CIRCUIT_SETTING)
+            && let Some((_, circuit_id)) = current
+                .iter()
+                .find(|(key, _)| key == crate::identity::modes::race::RACE_CIRCUIT_SETTING)
+        {
+            merged.push((
+                crate::identity::modes::race::RACE_CIRCUIT_SETTING.to_owned(),
+                circuit_id.clone(),
+            ));
+        }
+        let settings = serde_json::to_string(&merged)
+            .map_err(|_| PlayerStoreError::Storage(rusqlite::Error::InvalidQuery))?;
+        let updated = self
+            .connection
+            .execute(
+                "UPDATE lobby_custom_rooms SET room_settings = ?2
+                 WHERE room_id = ?1 AND owner_id = ?3",
+                params![room_id as i64, settings, owner.get()],
+            )
+            .map_err(PlayerStoreError::Storage)?;
+        Ok(updated == 1)
+    }
+
     pub fn open(path: &Path) -> Result<Self, PlayerStoreError> {
         let connection = Connection::open(path).map_err(PlayerStoreError::Storage)?;
         connection
@@ -223,10 +338,462 @@ impl LobbyStore {
                  CREATE TABLE IF NOT EXISTS lobby_online_players (
                      player_id INTEGER PRIMARY KEY,
                      last_seen INTEGER NOT NULL
-                 );",
+                 );
+                 CREATE TABLE IF NOT EXISTS online_provider (
+                     singleton   INTEGER PRIMARY KEY CHECK (singleton = 1),
+                     provider_id TEXT NOT NULL,
+                     enabled     INTEGER NOT NULL DEFAULT 0,
+                     created_at  INTEGER NOT NULL,
+                     updated_at  INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS online_room_meta (
+                     room_id    INTEGER PRIMARY KEY,
+                     provider_id TEXT NOT NULL,
+                     source     TEXT NOT NULL CHECK (source IN ('local', 'server')),
+                     is_public  INTEGER NOT NULL DEFAULT 0,
+                     expires_at INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS online_room_meta_public
+                     ON online_room_meta (is_public, expires_at);
+                 CREATE TABLE IF NOT EXISTS online_directory (
+                     provider_id TEXT NOT NULL,
+                     room_id     INTEGER NOT NULL,
+                     source      TEXT NOT NULL CHECK (source IN ('local', 'server')),
+                     mode        INTEGER NOT NULL,
+                     map_id      INTEGER NOT NULL,
+                     capacity    INTEGER NOT NULL,
+                     members     INTEGER NOT NULL,
+                     expires_at  INTEGER NOT NULL,
+                     updated_at  INTEGER NOT NULL,
+                     PRIMARY KEY (provider_id, room_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS online_directory_live
+                     ON online_directory (expires_at, mode);
+                 CREATE TABLE IF NOT EXISTS online_room_sessions (
+                     session TEXT PRIMARY KEY,
+                     room_id INTEGER NOT NULL,
+                     actor_id INTEGER NOT NULL,
+                     native_id INTEGER NOT NULL,
+                     source TEXT NOT NULL,
+                     server_id TEXT NOT NULL,
+                     expires_at INTEGER NOT NULL,
+                     UNIQUE(room_id, native_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS online_room_sessions_room
+                     ON online_room_sessions(room_id);
+                 CREATE TABLE IF NOT EXISTS online_room_capabilities (
+                     room_id INTEGER PRIMARY KEY,
+                     required TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS online_guest_roles (
+                     player_id INTEGER PRIMARY KEY,
+                     session TEXT NOT NULL UNIQUE,
+                     authenticated INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE IF NOT EXISTS online_guest_profiles (
+                     session TEXT PRIMARY KEY,
+                     display_name TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS online_guest_profile_snapshots (
+                     session TEXT PRIMARY KEY,
+                     payload TEXT NOT NULL,
+                     applied INTEGER NOT NULL DEFAULT 0
+                 );
+                 ",
             )
             .map_err(PlayerStoreError::Storage)?;
         Ok(Self { connection })
+    }
+
+    pub fn online_provider_state(&self) -> Result<OnlineProviderState, PlayerStoreError> {
+        let now = now_seconds();
+        let generated = random_token("lp_")?;
+        self.connection
+            .execute(
+                "INSERT OR IGNORE INTO online_provider
+                 (singleton, provider_id, enabled, created_at, updated_at)
+                 VALUES (1, ?1, 0, ?2, ?2)",
+                params![generated, now as i64],
+            )
+            .map_err(PlayerStoreError::Storage)?;
+        self.connection
+            .query_row(
+                "SELECT provider_id, enabled FROM online_provider WHERE singleton = 1",
+                [],
+                |row| {
+                    Ok(OnlineProviderState {
+                        provider_id: row.get(0)?,
+                        enabled: row.get::<_, i64>(1)? != 0,
+                    })
+                },
+            )
+            .map_err(PlayerStoreError::Storage)
+    }
+
+    pub fn set_online_provider_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<OnlineProviderState, PlayerStoreError> {
+        let state = self.online_provider_state()?;
+        let now = now_seconds();
+        self.connection
+            .execute(
+                "UPDATE online_provider SET enabled = ?1, updated_at = ?2 WHERE singleton = 1",
+                params![if enabled { 1_i64 } else { 0_i64 }, now as i64],
+            )
+            .map_err(PlayerStoreError::Storage)?;
+        if !enabled {
+            self.connection
+                .execute(
+                    "DELETE FROM online_directory WHERE provider_id = ?1",
+                    params![state.provider_id],
+                )
+                .map_err(PlayerStoreError::Storage)?;
+            self.connection
+                .execute(
+                    "UPDATE online_room_meta
+                     SET is_public = 0, expires_at = 0, updated_at = ?2
+                     WHERE provider_id = ?1",
+                    params![state.provider_id, now as i64],
+                )
+                .map_err(PlayerStoreError::Storage)?;
+        }
+        Ok(OnlineProviderState {
+            provider_id: state.provider_id,
+            enabled,
+        })
+    }
+
+    pub fn set_online_room_public(
+        &self,
+        room_id: u64,
+        public: bool,
+        ttl_secs: u64,
+    ) -> Result<bool, PlayerStoreError> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        ).map_err(PlayerStoreError::Storage)?;
+        let exists: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT 1 FROM online_room_meta WHERE room_id = ?1",
+                params![room_id as i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(PlayerStoreError::Storage)?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        if public {
+            let enabled: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM online_provider WHERE singleton=1 AND enabled<>0)",
+                [], |row| row.get(0),
+            ).map_err(PlayerStoreError::Storage)?;
+            if !enabled { return Ok(false); }
+        }
+        let now = now_seconds();
+        let expires_at = if public {
+            now.saturating_add(ttl_secs.max(1))
+        } else {
+            0
+        };
+        self.connection
+            .execute(
+                "UPDATE online_room_meta
+                 SET is_public = ?2, expires_at = ?3, updated_at = ?4
+                 WHERE room_id = ?1",
+                params![
+                    room_id as i64,
+                    if public { 1_i64 } else { 0_i64 },
+                    expires_at as i64,
+                    now as i64
+                ],
+            )
+            .map_err(PlayerStoreError::Storage)?;
+        self.sync_online_room(room_id)?;
+        tx.commit().map_err(PlayerStoreError::Storage)?;
+        Ok(true)
+    }
+
+    /// Extend an existing publication without undoing a concurrent withdrawal.
+    pub fn renew_online_room_public(
+        &self,
+        room_id: u64,
+        ttl_secs: u64,
+    ) -> Result<bool, PlayerStoreError> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        ).map_err(PlayerStoreError::Storage)?;
+        let now = now_seconds();
+        let updated = tx.execute(
+            "UPDATE online_room_meta SET expires_at=?2,updated_at=?3
+             WHERE room_id=?1 AND is_public<>0
+               AND EXISTS(SELECT 1 FROM online_provider WHERE singleton=1 AND enabled<>0)
+               AND EXISTS(SELECT 1 FROM online_room_sessions WHERE room_id=?1 AND expires_at>?3)",
+            params![room_id as i64, now.saturating_add(ttl_secs.max(1)) as i64, now as i64],
+        ).map_err(PlayerStoreError::Storage)?;
+        if updated == 0 { return Ok(false); }
+        self.sync_online_room(room_id)?;
+        tx.commit().map_err(PlayerStoreError::Storage)?;
+        Ok(true)
+    }
+
+    fn sync_online_room(&self, room_id: u64) -> Result<(), PlayerStoreError> {
+        let meta: Option<(String, String, i64, i64)> = self
+            .connection
+            .query_row(
+                "SELECT provider_id, source, is_public, expires_at
+                 FROM online_room_meta WHERE room_id = ?1",
+                params![room_id as i64],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(PlayerStoreError::Storage)?;
+        let Some((provider_id, source, is_public, expires_at)) = meta else {
+            return Ok(());
+        };
+        let room: Option<(i64, i64, i64)> = self
+            .connection
+            .query_row(
+                "SELECT match_type, scene_id, max_player_num
+                 FROM lobby_custom_rooms
+                 WHERE room_id = ?1 AND match_type <> 0",
+                params![room_id as i64],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(PlayerStoreError::Storage)?;
+        let Some((mode, map_id, capacity)) = room else {
+            self.connection
+                .execute(
+                    "DELETE FROM online_directory WHERE provider_id = ?1 AND room_id = ?2",
+                    params![provider_id, room_id as i64],
+                )
+                .map_err(PlayerStoreError::Storage)?;
+            self.connection
+                .execute(
+                    "DELETE FROM online_room_meta WHERE provider_id = ?1 AND room_id = ?2",
+                    params![provider_id, room_id as i64],
+                )
+                .map_err(PlayerStoreError::Storage)?;
+            return Ok(());
+        };
+        let members: i64 = self
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM (
+                     SELECT player_id AS id FROM lobby_room_members WHERE room_id = ?1
+                     UNION
+                     SELECT native_id AS id FROM online_room_sessions
+                     WHERE room_id = ?1 AND expires_at > ?2
+                 )",
+                params![room_id as i64, now_seconds() as i64],
+                |row| row.get(0),
+            )
+            .map_err(PlayerStoreError::Storage)?;
+        let now = now_seconds();
+        let live_public = is_public != 0 && expires_at > 0 && expires_at as u64 > now;
+        if live_public {
+            self.connection
+                .execute(
+                    "INSERT INTO online_directory
+                     (provider_id, room_id, source, mode, map_id, capacity, members, expires_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(provider_id, room_id) DO UPDATE SET
+                         source = excluded.source,
+                         mode = excluded.mode,
+                         map_id = excluded.map_id,
+                         capacity = excluded.capacity,
+                         members = excluded.members,
+                         expires_at = excluded.expires_at,
+                         updated_at = excluded.updated_at",
+                    params![
+                        provider_id,
+                        room_id as i64,
+                        source,
+                        mode,
+                        map_id,
+                        capacity.max(1),
+                        members.max(0),
+                        expires_at,
+                        now as i64
+                    ],
+                )
+                .map_err(PlayerStoreError::Storage)?;
+        } else {
+            self.connection
+                .execute(
+                    "DELETE FROM online_directory WHERE provider_id = ?1 AND room_id = ?2",
+                    params![provider_id, room_id as i64],
+                )
+                .map_err(PlayerStoreError::Storage)?;
+            if is_public != 0 {
+                self.connection
+                    .execute(
+                        "UPDATE online_room_meta
+                         SET is_public = 0, expires_at = 0, updated_at = ?3
+                         WHERE room_id = ?1 AND provider_id = ?2",
+                        params![room_id as i64, provider_id, now as i64],
+                    )
+                    .map_err(PlayerStoreError::Storage)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn online_room_summaries(
+        &self,
+        include_private: bool,
+        mode: Option<u16>,
+    ) -> Result<Vec<OnlineRoomSummary>, PlayerStoreError> {
+        let now = now_seconds() as i64;
+        self.connection
+            .execute(
+                "DELETE FROM online_directory WHERE expires_at <= ?1",
+                params![now],
+            )
+            .map_err(PlayerStoreError::Storage)?;
+        self.connection
+            .execute(
+                "UPDATE online_room_meta
+                 SET is_public = 0, expires_at = 0, updated_at = ?1
+                 WHERE is_public <> 0 AND expires_at > 0 AND expires_at <= ?1",
+                params![now],
+            )
+            .map_err(PlayerStoreError::Storage)?;
+        let mode = mode.map(i64::from);
+        let mut summaries = Vec::new();
+        if include_private {
+            let mut statement = self
+                .connection
+                .prepare(
+                    "SELECT m.room_id, c.match_type, c.scene_id, c.max_player_num,
+                            (SELECT COUNT(*) FROM (
+                                 SELECT player_id AS id FROM lobby_room_members r
+                                 WHERE r.room_id = m.room_id
+                                 UNION
+                                 SELECT native_id AS id FROM online_room_sessions s
+                                 WHERE s.room_id = m.room_id AND s.expires_at > ?1
+                             )),
+                            CASE WHEN m.is_public <> 0 AND m.expires_at > ?1 THEN 1 ELSE 0 END,
+                            m.source
+                     FROM online_room_meta m
+                     JOIN lobby_custom_rooms c
+                       ON c.room_id = m.room_id AND c.match_type <> 0
+                     WHERE (?2 IS NULL OR c.match_type = ?2)
+                     ORDER BY m.room_id",
+                )
+                .map_err(PlayerStoreError::Storage)?;
+            let rows = statement
+                .query_map(params![now, mode], |row| {
+                    let room_id = u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
+                    let mode = u16::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0);
+                    let map_id = u64::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or(0);
+                    let capacity = row.get::<_, i64>(3)?.max(1) as usize;
+                    let members = row.get::<_, i64>(4)?.max(0) as usize;
+                    let public = row.get::<_, i64>(5)? != 0;
+                    let source = row.get(6)?;
+                    Ok(OnlineRoomSummary {
+                        room_id,
+                        mode,
+                        map_id,
+                        members,
+                        capacity,
+                        public,
+                        source,
+                    })
+                })
+                .map_err(PlayerStoreError::Storage)?;
+            for row in rows {
+                let summary = row.map_err(PlayerStoreError::Storage)?;
+                if summary.room_id > 0 {
+                    summaries.push(summary);
+                }
+            }
+            return Ok(summaries);
+        }
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT room_id, mode, map_id, capacity, members, source
+                 FROM online_directory
+                 WHERE expires_at > ?1 AND (?2 IS NULL OR mode = ?2)
+                 ORDER BY room_id",
+            )
+            .map_err(PlayerStoreError::Storage)?;
+        let rows = statement
+            .query_map(params![now, mode], |row| {
+                let room_id = u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
+                let mode = u16::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0);
+                let map_id = u64::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or(0);
+                let capacity = row.get::<_, i64>(3)?.max(1) as usize;
+                let members = row.get::<_, i64>(4)?.max(0) as usize;
+                let source = row.get(5)?;
+                Ok(OnlineRoomSummary {
+                    room_id,
+                    mode,
+                    map_id,
+                    members,
+                    capacity,
+                    public: true,
+                    source,
+                })
+            })
+            .map_err(PlayerStoreError::Storage)?;
+        for row in rows {
+            let summary = row.map_err(PlayerStoreError::Storage)?;
+            if summary.room_id > 0 {
+                summaries.push(summary);
+            }
+        }
+        Ok(summaries)
+    }
+
+    /// Online rooms accept native game entry only after a verified admission.
+    pub fn online_native_admission(
+        &self,
+        room_id: u64,
+        player: PlayerId,
+    ) -> Result<Option<bool>, PlayerStoreError> {
+        let online: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM online_room_meta WHERE room_id=?1)",
+            params![room_id as i64], |row| row.get(0),
+        ).map_err(PlayerStoreError::Storage)?;
+        if !online { return Ok(None); }
+        let admitted = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM online_room_sessions s
+             WHERE s.room_id=?1 AND s.native_id=?2 AND s.expires_at>?3
+               AND ((s.actor_id=?2 AND s.source IN ('server','local'))
+                 OR (s.source='guest' AND EXISTS(
+                     SELECT 1 FROM online_guest_roles g
+                     WHERE g.player_id=?2 AND g.session=s.session AND g.authenticated=1))))",
+            params![room_id as i64, player.get(), now_seconds() as i64], |row| row.get(0),
+        ).map_err(PlayerStoreError::Storage)?;
+        Ok(Some(admitted))
+    }
+
+    /// Authenticate temporary guest credentials before normal player login.
+    pub fn authenticate_online_guest(
+        &self,
+        player: PlayerId,
+        credential: &[u8; 32],
+    ) -> Result<crate::online_rooms::guest::GuestAuth, String> {
+        crate::online_rooms::guest::authenticate(&self.connection, player.get(), credential)
+    }
+
+    /// Apply the authenticated guest's pending local blueprint snapshot once.
+    /// `authenticate_online_guest` already does this atomically before login;
+    /// this wrapper remains available for explicit verification or recovery.
+    pub fn apply_online_guest_profile(
+        &self,
+        player: PlayerId,
+    ) -> Result<crate::online_rooms::guest::GuestProfileApply, String> {
+        crate::online_rooms::guest::profile::apply(&self.connection, player.get())
     }
 
     pub fn rooms(&self) -> Result<Vec<LobbyRoomStatus>, PlayerStoreError> {
@@ -419,9 +986,12 @@ impl LobbyStore {
         self.connection
             .execute(
                 "DELETE FROM lobby_custom_rooms
-                 WHERE room_id NOT IN (SELECT room_id FROM lobby_room_members)
-                   AND room_id NOT IN (SELECT room_id FROM lobby_room_watchers)",
-                [],
+                 WHERE owner_id <> 0
+                   AND room_id NOT IN (SELECT room_id FROM lobby_room_members)
+                   AND room_id NOT IN (SELECT room_id FROM lobby_room_watchers)
+                   AND NOT EXISTS (SELECT 1 FROM online_room_sessions s
+                                   WHERE s.room_id=lobby_custom_rooms.room_id AND s.expires_at>?1)",
+                params![now_seconds() as i64],
             )
             .map_err(PlayerStoreError::Storage)?;
         if let Some(room_id) = room_id {
@@ -514,9 +1084,12 @@ impl LobbyStore {
         self.connection
             .execute(
                 "DELETE FROM lobby_custom_rooms
-                 WHERE room_id NOT IN (SELECT room_id FROM lobby_room_members)
-                   AND room_id NOT IN (SELECT room_id FROM lobby_room_watchers)",
-                [],
+                 WHERE owner_id <> 0
+                   AND room_id NOT IN (SELECT room_id FROM lobby_room_members)
+                   AND room_id NOT IN (SELECT room_id FROM lobby_room_watchers)
+                   AND NOT EXISTS (SELECT 1 FROM online_room_sessions s
+                                   WHERE s.room_id=lobby_custom_rooms.room_id AND s.expires_at>?1)",
+                params![now_seconds() as i64],
             )
             .map_err(PlayerStoreError::Storage)?;
         Ok(())
@@ -597,7 +1170,10 @@ impl LobbyStore {
             )
             .map_err(PlayerStoreError::Storage)?
             .max(100001) as u64;
-        let room_settings = normalize_room_settings(match_type, room_settings);
+        let mut room_settings = normalize_room_settings(match_type, room_settings);
+        // The owner sets the password separately. Public room options cannot
+        // supply a stored verifier or claim that a new room is already locked.
+        room_settings.retain(|(key, _)| key != "password_required");
         let settings = serde_json::to_string(&room_settings)
             .map_err(|_| PlayerStoreError::Storage(rusqlite::Error::InvalidQuery))?;
         let bans = serde_json::to_string(ban_type_ids)
@@ -623,7 +1199,7 @@ impl LobbyStore {
         Ok(LobbyRoom {
             id: room_id,
             name: "自定义房间",
-            mode_name: "占点",
+            mode_name: custom_mode_name(match_type),
             match_type,
             scene_id,
             capacity: Some(usize::from(max_player_num)),
@@ -642,7 +1218,7 @@ impl LobbyStore {
                     Ok(LobbyRoom {
                         id: room_id,
                         name: "自定义房间",
-                        mode_name: "占点",
+                        mode_name: custom_mode_name(row.get::<_, i64>(0)? as u16),
                         match_type: row.get::<_, i64>(0)? as u16,
                         scene_id: row.get::<_, i64>(1)? as u64,
                         capacity: Some(row.get::<_, i64>(2)?.max(1) as usize),
@@ -653,6 +1229,94 @@ impl LobbyStore {
             )
             .optional()
             .map_err(PlayerStoreError::Storage)
+    }
+
+    pub fn set_room_password(
+        &self,
+        room_id: u64,
+        owner: PlayerId,
+        password: Option<&str>,
+    ) -> Result<bool, PlayerStoreError> {
+        let stored: Option<(i64, String)> = self
+            .connection
+            .query_row(
+                "SELECT owner_id, room_settings FROM lobby_custom_rooms
+                 WHERE room_id = ?1 AND match_type <> 0",
+                params![room_id as i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(PlayerStoreError::Storage)?;
+        let Some((owner_id, settings)) = stored else {
+            return Ok(false);
+        };
+        if owner_id != owner.get() {
+            return Ok(false);
+        }
+        let mut settings = serde_json::from_str::<Vec<(String, String)>>(&settings)
+            .map_err(|_| PlayerStoreError::Storage(rusqlite::Error::InvalidQuery))?;
+        settings.retain(|(key, _)| !key.starts_with("password_"));
+        if let Some(password) = password.filter(|value| !value.is_empty()) {
+            let mut salt = [0u8; 16];
+            getrandom::fill(&mut salt).map_err(|_| PlayerStoreError::Random)?;
+            let salt =
+                SaltString::encode_b64(&salt).map_err(|_| PlayerStoreError::PasswordHash)?;
+            let hash = Argon2::default()
+                .hash_password(password.as_bytes(), &salt)
+                .map(|hash| hash.to_string())
+                .map_err(|_| PlayerStoreError::PasswordHash)?;
+            settings.push(("password_hash".to_owned(), hash));
+        }
+        let settings = serde_json::to_string(&settings)
+            .map_err(|_| PlayerStoreError::Storage(rusqlite::Error::InvalidQuery))?;
+        let updated = self.connection
+            .execute(
+                "UPDATE lobby_custom_rooms SET room_settings = ?2 WHERE room_id = ?1 AND owner_id = ?3",
+                params![room_id as i64, settings, owner.get()],
+            )
+            .map_err(PlayerStoreError::Storage)?;
+        Ok(updated == 1)
+    }
+
+    fn room_password_hash(
+        &self,
+        room_id: u64,
+    ) -> Result<Option<String>, PlayerStoreError> {
+        let settings: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT room_settings FROM lobby_custom_rooms WHERE room_id = ?1",
+                params![room_id as i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(PlayerStoreError::Storage)?;
+        let Some(settings) = settings else {
+            return Ok(None);
+        };
+        let entries = serde_json::from_str::<Vec<(String, String)>>(&settings)
+            .map_err(|_| PlayerStoreError::Storage(rusqlite::Error::InvalidQuery))?;
+        Ok(entries.into_iter().find_map(|(key, value)| {
+            (key == "password_hash").then_some(value)
+        }))
+    }
+
+    pub fn room_password_required(&self, room_id: u64) -> Result<bool, PlayerStoreError> {
+        self.room_password_hash(room_id).map(|hash| hash.is_some())
+    }
+
+    pub fn verify_room_password(
+        &self,
+        room_id: u64,
+        password: &str,
+    ) -> Result<bool, PlayerStoreError> {
+        let Some(stored) = self.room_password_hash(room_id)? else {
+            return Ok(false);
+        };
+        let parsed = PasswordHash::new(&stored).map_err(|_| PlayerStoreError::PasswordHash)?;
+        Ok(Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok())
     }
 
     pub fn room_lookup(&self, room_id: u64) -> Result<Option<LobbyRoom>, PlayerStoreError> {
@@ -837,6 +1501,9 @@ impl LobbyStore {
 
     /// Remove memberships and online marks left by a previous server process.
     pub fn reset_runtime_state(&self) -> Result<(), PlayerStoreError> {
+        if let Err(error) = crate::online_rooms::guest::cleanup_on_restart(&self.connection) {
+            eprintln!("temporary guest startup cleanup failed: {error}");
+        }
         self.connection
             .execute_batch(
                 "DELETE FROM lobby_room_members;
@@ -844,7 +1511,13 @@ impl LobbyStore {
                  DELETE FROM lobby_custom_rooms;
                  DELETE FROM lobby_room_ready;
                  DELETE FROM lobby_room_seats;
-                 DELETE FROM lobby_online_players;",
+                 DELETE FROM lobby_online_players;
+                 DELETE FROM online_room_sessions;
+                 DELETE FROM online_room_capabilities;
+                 DELETE FROM online_room_meta;
+                 DELETE FROM online_directory;
+                 DELETE FROM online_guest_profiles
+                  WHERE session NOT IN (SELECT session FROM online_guest_roles);",
             )
             .map_err(PlayerStoreError::Storage)
     }

@@ -37,9 +37,16 @@ pub(crate) mod modes;
 mod identity_party;
 #[path = "identity_party_test_garage.rs"]
 mod identity_party_test_garage;
+#[path = "identity_admission.rs"]
+mod identity_admission;
 
 #[path = "identity_lobby.rs"]
 mod identity_lobby;
+#[path = "identity_lobby_challenge.rs"]
+mod identity_lobby_challenge;
+
+#[path = "identity_race_room.rs"]
+mod identity_race_room;
 
 #[path = "identity_match_team.rs"]
 mod identity_match_team;
@@ -61,6 +68,10 @@ mod combat_toggle;
 
 #[path = "identity_arena_control.rs"]
 mod identity_arena_control;
+#[path = "identity_weapon_hits.rs"]
+mod identity_weapon_hits;
+#[path = "identity_rotary.rs"]
+pub(crate) mod identity_rotary;
 #[path = "identity_guided_missile.rs"]
 mod identity_guided_missile;
 #[path = "identity_guided_missile_motion.rs"]
@@ -174,10 +185,15 @@ mod identity_stage_1012;
 mod identity_stage_1030;
 #[path = "identity_stage_1110.rs"]
 mod identity_stage_1110;
+#[path = "identity_stage_combat.rs"]
+mod identity_stage_combat;
 
 #[path = "identity_player_detail.rs"]
 mod identity_player_detail;
+#[path = "identity_career.rs"]
+mod identity_career;
 
+use identity_admission::{AccessKind, Admission, Attempt, PlayerPresence};
 use identity_guided_missile::{GuidedEnd, GuidedMissileTracker, GuidedMotion};
 use identity_lobby::LobbyRoomReturn;
 
@@ -228,6 +244,7 @@ pub enum IdentityError {
     RegistrationInviteRequired,
     InvalidRegistrationInvite,
     PlayerDisabled,
+    Admission(String),
     InvalidTicket,
     WrongPhase,
     Protocol,
@@ -246,6 +263,7 @@ impl fmt::Display for IdentityError {
             Self::RegistrationInviteRequired => "registration invitation required",
             Self::InvalidRegistrationInvite => "invalid registration invitation",
             Self::PlayerDisabled => "local player is disabled",
+            Self::Admission(reason) => reason.as_str(),
             Self::InvalidTicket => "invalid or consumed ticket",
             Self::WrongPhase => "message is invalid in this connection phase",
             Self::Protocol => "malformed or unsupported protocol message",
@@ -288,6 +306,7 @@ pub struct ConnectionState {
     channel: Channel,
     phase: Phase,
     player: Option<PlayerId>,
+    access: Option<AccessKind>,
     game_binding: Option<GameBinding>,
     /// IP the client declared in its native verify-version message. The game
     /// sockets are separate transports, so this survives the Auth->Login
@@ -299,6 +318,7 @@ pub struct ConnectionState {
     /// `s_verify_sdk` body held while the panel's invite-code gate is open.
     pending_auth: Option<Vec<u8>>,
     pending_login_invite: Option<String>,
+    pending_verification: Option<std::time::Instant>,
     pending_auth_ticket: Option<[u8; 32]>,
     invite_attempts: u8,
     outbox: std::sync::Arc<crate::outbox::Outbox>,
@@ -343,6 +363,7 @@ impl Pk1201Handoff {
 /// Persists across TCP transports. Only a binding's current generation may act.
 struct GameSession {
     player: PlayerId,
+    access: AccessKind,
     ticket: [u8; 32],
     /// Current client reconnect credential; the room's internal ticket stays stable.
     connection_ticket: [u8; 32],
@@ -405,11 +426,13 @@ impl ConnectionState {
             channel,
             phase,
             player: None,
+            access: None,
             game_binding: None,
             client_ip: None,
             peer_ip: None,
             pending_auth: None,
             pending_login_invite: None,
+            pending_verification: None,
             pending_auth_ticket: None,
             invite_attempts: 0,
             outbox: std::sync::Arc::new(crate::outbox::Outbox::new()),
@@ -449,6 +472,7 @@ enum TicketStage {
 #[derive(Clone, Copy)]
 struct TicketGrant {
     player: PlayerId,
+    access: AccessKind,
     stage: TicketStage,
     client_ip: Option<IpAddr>,
 }
@@ -462,9 +486,17 @@ pub struct IdentityCore {
     catalog: crate::catalog::Catalog,
     shop_gifts: ShopGiftCatalog,
     rooms: crate::arena::RoomRegistry,
+    next_pvp_refresh: Option<Instant>,
+    rotary_capabilities: BTreeMap<crate::arena::MemberId, u32>,
+    rotary_switch: Option<crate::workbench_mods::RotarySwitch>,
     match_teams: identity_match_team::MatchTeams,
+    lobby_challenges: identity_lobby_challenge::LobbyChallenges,
     private_actions: identity_private_actions::PrivateActions,
     private_kicks: Vec<identity_private_actions::Kick>,
+    /// Short-lived proof that a player passed a custom-room password check.
+    room_join_grants: BTreeMap<(u64, u64), Instant>,
+    /// Room-owner mutes keyed by lobby room id and target player.
+    room_mutes: BTreeMap<(u64, u64), Instant>,
     infinite_bot_wait: BTreeMap<crate::arena::RoomId, identity_infinite_bots::InfiniteBotWait>,
     /// 600/612 state machines keyed by the arena room id. The 700 family keeps
     /// its existing `ArenaRoom::infinite` ownership.
@@ -483,16 +515,13 @@ pub struct IdentityCore {
     /// bullet id. A member entering while one is still flying receives the
     /// same pair, which the room's private volley ledger cannot hand out.
     aoi_missiles: BTreeMap<crate::arena::RoomId, RoomMissiles>,
-    /// Last settled Game3049 hit per room, player and reported gun block type.
-    /// Auto-gun rows carry `interval: -1`, so the service window falls back to
-    /// the recovered family cadence or the documented 0.25 s compatibility
-    /// value instead of trusting the client's own timer.
-    auto_gun_last_hit: BTreeMap<(crate::arena::RoomId, u64, u32), Instant>,
-    /// Game3023 has no bullet id, so shield hits are gated per firing weapon.
-    /// Keying by target block would let one weapon skip its interval by
-    /// alternating between shield blocks. The interval comes from the firing
-    /// row; without one no gate is invented.
-    shield_hit_last: BTreeMap<(crate::arena::RoomId, u64, u32), Instant>,
+    /// One physical gun cannot report the same shot through 1033, 3020,
+    /// 3023 and 3049. Other guns on the same button remain independent.
+    reported_last_hit: BTreeMap<identity_weapon_hits::WeaponKey, Instant>,
+    /// Last settled client-reported hull hit for one physical held Gatling.
+    /// The server emits its ray actions at the official 0.1 s cadence; reports
+    /// for the same gun block cannot settle faster than that cadence.
+    held_gatling_last_hit: BTreeMap<(crate::arena::RoomId, u64, u64), Instant>,
     /// One diagnostic line per room/player/gun/reason, so a malformed auto-gun
     /// report cannot flood stderr while still naming every distinct refusal.
     auto_gun_notes: BTreeSet<(crate::arena::RoomId, u64, u32, &'static str)>,
@@ -639,6 +668,8 @@ struct RoomCombatBuffs {
     /// reconcile comes from this runtime; there is no second buff engine.
     runtime: CombatSkillRuntime,
     origins: BTreeMap<RoomBuffKey, RoomBuffOrigin>,
+    // Only recipient IDs. The parent in CombatSkillRuntime owns all timing.
+    frost_recipients: BTreeMap<RoomBuffKey, BTreeSet<u64>>,
     /// Persistent two-phase states such as `skill_light_box`. These are
     /// deliberately separate from the timed B1 runtime: they end on the
     /// native remove action, not on `persist_time`.
@@ -654,6 +685,7 @@ impl RoomCombatBuffs {
         Self {
             runtime: CombatSkillRuntime::new(),
             origins: BTreeMap::new(),
+            frost_recipients: BTreeMap::new(),
             toggles: combat_toggle::ToggleEngine::new(),
             blocked: BTreeSet::new(),
             last_tick: now,
@@ -866,6 +898,20 @@ fn combat_block_frame(id: u16, block: u64) -> Vec<u8> {
     output
 }
 
+fn placed_report_frames(hit: &crate::arena_skills::PlacedHit) -> Vec<Vec<u8>> {
+    if hit.after_hp > 0.0 {
+        return placed_state_frame(hit).into_iter().collect();
+    }
+    let mut frames = Vec::new();
+    if matches!(hit.item.kind, crate::arena_skills::PlacedKind::Projection { .. })
+        && let Some(hash) = hit.item.block_hash
+    {
+        frames.push(crate::arena_messages::projection_destroy(hit.item.guid, hash));
+    }
+    frames.push(hit.item.destroy_frame());
+    frames
+}
+
 /// Non-lethal state frame for one server-owned placed object. The native
 /// builder cell reports mid-life HP through Game1624 and an ice-wall segment
 /// through Game404; the projection is a tank and keeps its own block channel.
@@ -881,7 +927,9 @@ fn placed_state_frame(hit: &crate::arena_skills::PlacedHit) -> Option<Vec<u8>> {
         crate::arena_skills::PlacedKind::Summon { .. } => {
             Some(crate::arena_messages::icicle_state(hit.item.guid, hp))
         }
-        crate::arena_skills::PlacedKind::Projection { .. } => None,
+        crate::arena_skills::PlacedKind::Projection { .. } => Some(
+            crate::arena_messages::combat_hp(hit.item.guid, hit.item.block_hash?, hp as u16)
+        ),
     }
 }
 
@@ -1235,6 +1283,7 @@ fn decode_build_block(payload: &[u8]) -> Option<(u64, u8, [f32; 3], [f32; 4])> {
 /// hit_tank_id:uint64, hit_block_hash:uint64, hit_position:vector3,
 /// hit_normal:vector3, is_shield:uint8 }`.
 struct AutoGunHit {
+    block_guid: u64,
     weapon_block_type: u32,
     hit_tank: u64,
     hit_block_hash: u64,
@@ -1243,7 +1292,7 @@ struct AutoGunHit {
 
 fn decode_auto_gun_hit(payload: &[u8]) -> Option<AutoGunHit> {
     let mut input = Reader::new(payload);
-    let _block_guid = input.u64().ok()?;
+    let block_guid = input.u64().ok()?;
     let weapon_block_type = u32::try_from(input.u64().ok()?).ok()?;
     let _action_type = input.string().ok()?;
     let hit_tank = input.u64().ok()?;
@@ -1253,6 +1302,7 @@ fn decode_auto_gun_hit(payload: &[u8]) -> Option<AutoGunHit> {
     let is_shield = input.u8().ok()?;
     input.finish().ok()?;
     Some(AutoGunHit {
+        block_guid,
         weapon_block_type,
         hit_tank,
         hit_block_hash,
@@ -1260,25 +1310,20 @@ fn decode_auto_gun_hit(payload: &[u8]) -> Option<AutoGunHit> {
     })
 }
 
-/// Recovered `info_skill.max_distance` of 4020. The catalog carries the same
-/// value on every auto-gun block row; keeping the 4020 row explicit lets a
-/// malformed or older row still use the documented original range.
-const AUTO_GUN_MAX_DISTANCE_4020: f32 = 35.0;
-/// All recovered auto-gun rows carry `interval: -1.0`. The private server uses
-/// this compatibility cadence until a positive same-family catalog value is
-/// available; it is not claimed as an original fire interval.
-const AUTO_GUN_COMPAT_INTERVAL: f32 = 0.25;
-const AUTO_GUN_FAMILY: &[u32] = &[4020, 4021, 1004020, 1004021, 1061, 1062, 1065, 1066];
-
-fn is_auto_gun_skill(config: &crate::arena::combat::SkillConfig) -> bool {
-    matches!(
-        config.skill_type.as_deref(),
-        Some("skill_auto_gun" | "skill_big_auto_gun" | "skill_big_auto_gun_4_barrel")
-    ) || matches!(
-        config.weapon_component.as_deref(),
-        Some("weapon_auto_shoot" | "weapon_big_auto_gun")
-    )
+/// `info_skill.max_distance` is stored in blueprint cells. Native targeting,
+/// bullet lifetime and target lock multiply it by `TANK_LEN_SCALE == 10.0`.
+fn skill_scene_range(max_distance: Option<f32>) -> Option<f32> {
+    max_distance
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(|value| value * crate::arena::volley::BLOCK_SIZE)
 }
+
+/// Recovered 35-cell `info_skill.max_distance` of 4020 in scene units. The
+/// catalog carries the same value on every auto-gun block row; keeping the
+/// 4020 row explicit lets a malformed or older row still use the documented
+/// original range.
+const AUTO_GUN_MAX_DISTANCE_4020: f32 = 350.0;
+const AUTO_GUN_FAMILY: &[u32] = &[4020, 4021, 1004020, 1004021, 1061, 1062, 1065, 1066];
 
 fn auto_gun_interval(
     config: &crate::arena::combat::SkillConfig,
@@ -1300,13 +1345,13 @@ fn auto_gun_interval(
                     &block,
                     crate::arena::combat::EquipmentControl::Player,
                 )?;
-                is_auto_gun_skill(&weapon.config)
+                crate::arena::combat::is_auto_gun_skill(&weapon.config)
                     .then(|| weapon.config.fire_cadence())
                     .flatten()
             })
         })
         .filter(|interval| interval.is_finite() && *interval > 0.0)
-        .unwrap_or(AUTO_GUN_COMPAT_INTERVAL)
+        .unwrap_or(crate::arena::combat::AUTO_GUN_SHOOT_INTERVAL)
 }
 
 /// Fire interval for a client-reported shot. `interval: -1.0` is a real value
@@ -1322,23 +1367,25 @@ fn reported_shot_interval(
     config
         .interval
         .filter(|seconds| positive(*seconds))
+        .or_else(|| is_hand_gun_skill(config).then(|| hand_gun_interval(config)))
         .or_else(|| config.release_cooldown().filter(|seconds| positive(*seconds)))
         .or_else(|| {
-            is_auto_gun_skill(config).then(|| auto_gun_interval(config, catalog, garage))
+            crate::arena::combat::is_auto_gun_skill(config)
+                .then(|| auto_gun_interval(config, catalog, garage))
         })
 }
 
-/// Recovered `info_skill.max_distance` shared by the 碧蓝使者 hand-gun rows.
-/// The catalog carries 250 on every family row; the explicit value keeps that
-/// documented original range when an older row omits the field.
-const HAND_GUN_MAX_DISTANCE: f32 = 250.0;
+/// Recovered 250-cell `info_skill.max_distance` shared by the 碧蓝使者
+/// hand-gun rows, converted to 2500 scene units. The explicit value keeps
+/// that documented original range when an older row omits the field.
+const HAND_GUN_MAX_DISTANCE: f32 = 2500.0;
 /// The 2019 website lists 碧蓝使者 `ss` = 10 shots/s. Every hand-gun catalog
 /// row carries `interval: -1.0`, so the server window uses the documented
 /// 0.1 s cadence; a positive catalog `interval` takes precedence.
-const HAND_GUN_COMPAT_INTERVAL: f32 = 0.1;
 /// Corrected 2023 player measurement: 碧蓝使者 level 1/2 deal 100/110 to a
-/// module. These are fallbacks for the two recovered block rows only; 4142
-/// and 5004141 have no recovered HP profile and must not fall through to 40.
+/// module. These are fallbacks for the two measured block rows only. An
+/// installed 4142 selects its held ray through the catalog, never a block
+/// fallback. An unrelated AI ray without a known profile stays unresolved.
 const HAND_GUN_DAMAGE_4140: u16 = 100;
 const HAND_GUN_DAMAGE_4141: u16 = 110;
 
@@ -1351,8 +1398,10 @@ fn hand_gun_damage(block_type: u32) -> Option<u16> {
 }
 
 fn is_hand_gun_skill(config: &crate::arena::combat::SkillConfig) -> bool {
-    config.weapon_component.as_deref() == Some("weapon_hand_gun")
+    crate::arena::combat::is_hand_gun_skill(config)
 }
+
+const HAND_GUN_COMPAT_INTERVAL: f32 = crate::arena::combat::HAND_GUN_SHOT_INTERVAL;
 
 /// Catalog classification of a reported Game3020 block type. Resolving the
 /// type through a stand-in block keeps forged reports identifiable even when
@@ -1379,9 +1428,8 @@ fn is_hand_gun_report(
 
 fn hand_gun_interval(config: &crate::arena::combat::SkillConfig) -> f32 {
     config
-        .fire_cadence()
-        .filter(|interval| interval.is_finite() && *interval > 0.0)
-        .unwrap_or(HAND_GUN_COMPAT_INTERVAL)
+        .hand_gun_interval()
+        .unwrap_or(crate::arena::combat::HAND_GUN_SHOT_INTERVAL)
 }
 
 fn parse_skill_extra(payload: &[u8]) -> Option<(u64, u64, SkillExtraParams)> {
@@ -1608,9 +1656,15 @@ impl IdentityCore {
             catalog,
             shop_gifts: ShopGiftCatalog::default(),
             rooms: crate::arena::RoomRegistry::new(),
+            next_pvp_refresh: None,
+            rotary_capabilities: BTreeMap::new(),
+            rotary_switch: None,
             match_teams: identity_match_team::MatchTeams::default(),
+            lobby_challenges: identity_lobby_challenge::LobbyChallenges::default(),
             private_actions: identity_private_actions::PrivateActions::default(),
             private_kicks: Vec::new(),
+            room_join_grants: BTreeMap::new(),
+            room_mutes: BTreeMap::new(),
             infinite_bot_wait: BTreeMap::new(),
             mode_matches: BTreeMap::new(),
             skill_placements: BTreeMap::new(),
@@ -1618,8 +1672,8 @@ impl IdentityCore {
             combat_buffs: BTreeMap::new(),
             teleport_flights: BTreeMap::new(),
             aoi_missiles: BTreeMap::new(),
-            auto_gun_last_hit: BTreeMap::new(),
-            shield_hit_last: BTreeMap::new(),
+            reported_last_hit: BTreeMap::new(),
+            held_gatling_last_hit: BTreeMap::new(),
             auto_gun_notes: BTreeSet::new(),
             pending_physics: BTreeMap::new(),
             tickets: BTreeMap::new(),
@@ -1658,6 +1712,13 @@ impl IdentityCore {
 
     pub fn with_lobby(mut self, lobby: crate::lobby_rooms::LobbyStore) -> Self {
         self.lobby = Some(lobby);
+        self
+    }
+
+    pub(crate) fn with_workbench_mods(mut self, config_path: &std::path::Path) -> Self {
+        self.rotary_switch = Some(crate::workbench_mods::RotarySwitch::for_config(
+            config_path,
+        ));
         self
     }
 
@@ -1778,6 +1839,47 @@ impl IdentityCore {
             Ok(_) => Err(IdentityError::PlayerDisabled),
             Err(PlayerStoreError::NotFound) => Err(IdentityError::InvalidTicket),
             Err(error) => Err(IdentityError::Store(error)),
+        }
+    }
+
+    fn player_presence(&self) -> PlayerPresence {
+        PlayerPresence::from_sessions(
+            self.game_sessions
+                .values()
+                .filter_map(|slot| slot.as_ref())
+                .map(|game| (game.player.get(), game.disconnected_at.is_none())),
+        )
+    }
+
+    fn read_admission(&mut self) -> Result<Admission, IdentityError> {
+        let presence = self.player_presence();
+        Admission::read(&mut self.store, presence)
+    }
+
+    fn local_access(&mut self, player: PlayerId) -> Result<AccessKind, IdentityError> {
+        if self.lobby.is_some() && identity_admission::is_temporary_guest(&mut self.store, player)? {
+            Ok(AccessKind::Guest)
+        } else {
+            Ok(AccessKind::Paired)
+        }
+    }
+
+    fn classify_auth(
+        &mut self,
+        auth: &AuthInfo,
+    ) -> Result<(AccessKind, Attempt, Option<PlayerId>), IdentityError> {
+        match auth {
+            AuthInfo::Local(player, _) => Ok((
+                self.local_access(*player)?,
+                Attempt::Authentication,
+                Some(*player),
+            )),
+            AuthInfo::Account { register: true, .. } => {
+                Ok((AccessKind::Account, Attempt::Registration, None))
+            }
+            AuthInfo::Account { register: false, .. } => {
+                Ok((AccessKind::Account, Attempt::Authentication, None))
+            }
         }
     }
 
@@ -2215,6 +2317,9 @@ impl IdentityCore {
             .map(|game| (game.player, game.arena))
             .ok_or(IdentityError::InvalidTicket)?;
         let guid = player.get() as u64;
+        if let Some(room_id) = arena {
+            self.stop_rotary_input(room_id, ticket, Instant::now())?;
+        }
         let team_cleanup = self.game_team_disconnect(guid);
         if let Some(room) = arena {
             self.private_member_departed(room, guid)?;
@@ -2302,14 +2407,7 @@ impl IdentityCore {
     }
 
     fn social_profile(&self, player: PlayerId) -> Result<SocialProfile, IdentityError> {
-        let entity = self.store.load(player).map_err(IdentityError::Store)?;
-        Ok(SocialProfile::new(
-            entity.id.get() as u64,
-            entity.name,
-            0,
-            0,
-            0,
-        ))
+        self.profile_social(player)
     }
 
     fn relay_outbound(
@@ -2438,7 +2536,12 @@ impl IdentityCore {
                 self.deliver(ticket, cleanup.clone())?;
             }
         }
-        self.arena_chat.leave(room_id, guid);
+        let preserve_items = self.rooms.get(room_id).is_some_and(|room| {
+            room.members.values().any(|member| member.player.id.get() as u64 != guid)
+                || (room.match_type() == 0
+                    && room.lobby_room_id() == Some(crate::lobby_rooms::LOBBY_ROOM_ID))
+        });
+        self.arena_chat.leave_preserving_items(room_id, guid, preserve_items);
         if let Some(mode) = self.mode_matches.get_mut(&room_id) {
             mode.remove(guid);
         }
@@ -2453,8 +2556,9 @@ impl IdentityCore {
             .is_some_and(|room| room.members.len() <= 1)
         {
             self.combat_buffs.remove(&room_id);
-            self.shield_hit_last.retain(|key, _| key.0 != room_id);
-            self.auto_gun_last_hit.retain(|key, _| key.0 != room_id);
+            self.reported_last_hit.retain(|key, _| key.0 != room_id);
+            self.held_gatling_last_hit
+                .retain(|key, _| key.0 != room_id);
             self.auto_gun_notes.retain(|key| key.0 != room_id);
         }
         let no_missiles = if let Some(missiles) = self.aoi_missiles.get_mut(&room_id) {
@@ -2498,7 +2602,7 @@ impl IdentityCore {
         }
         items
             .iter()
-            .map(crate::arena_skills::PlacedItem::delete_frame)
+            .flat_map(crate::arena_skills::PlacedItem::removal_frames)
             .collect()
     }
 
@@ -2869,7 +2973,8 @@ impl IdentityCore {
                 matches!(
                     weapon.config.weapon_component.as_deref(),
                     Some("weapon_ult" | "weapon_shield_ult")
-                ) || (block.block_type == crate::arena_cluster_tracker::SHOWROOM_TYPE
+                ) || identity_cluster_tracker::training_ultimate(match_type, block.block_type)
+                    || (block.block_type == crate::arena_cluster_tracker::SHOWROOM_TYPE
                     && weapon.weapon_type_id == crate::arena_cluster_tracker::SHOWROOM_TYPE)
                     || (matches!(match_type, 1200..=1202)
                         && identity_cluster_tracker::is_mode_variant(block.block_type, weapon.weapon_type_id))
@@ -2962,6 +3067,9 @@ impl IdentityCore {
             })
             .collect();
         own_frames.extend(room.cluster_showroom_energy.snapshot(ticket));
+        if let Some(state) = self.combat_buffs.get(&room_id) {
+            own_frames.extend(state.frost_snapshot(room, &self.config.combat));
+        }
         own_frames.extend(crate::arena_emp_silence::RoomEmpSilence::active_frames(
             room,
             Instant::now(),
@@ -3045,7 +3153,7 @@ impl IdentityCore {
                         .runtime
                         .remove_effect(key.target, key.type_id, key.skin_type)
                 {
-                    frames.push(event.frame());
+                    frames.extend(state.finish_effects([event]));
                 }
             }
             frames.extend(state.toggles.remove_block(source, block_guid));
@@ -3064,12 +3172,8 @@ impl IdentityCore {
     ) -> Vec<Vec<u8>> {
         let frames = if let Some(state) = self.combat_buffs.get_mut(&room_id) {
             state.origins.retain(|_, origin| origin.source != source);
-            let mut frames: Vec<_> = state
-                .runtime
-                .remove_source(source)
-                .iter()
-                .map(crate::combat_skill_effects::EffectEvent::frame)
-                .collect();
+            let events = state.runtime.remove_source(source);
+            let mut frames = state.finish_effects(events);
             frames.extend(state.toggles.remove_owner(source));
             frames
         } else {
@@ -3095,20 +3199,7 @@ impl IdentityCore {
                 .runtime
                 .tick_room(room, elapsed_seconds)
                 .map_err(|_| IdentityError::Protocol)?;
-            for event in &events {
-                if matches!(
-                    event.kind,
-                    crate::combat_skill_effects::EffectEventKind::Removed
-                        | crate::combat_skill_effects::EffectEventKind::Expired
-                ) {
-                    state.origins.remove(&RoomBuffKey {
-                        target: event.target,
-                        type_id: event.type_id,
-                        skin_type: event.skin_type,
-                    });
-                }
-            }
-            events
+            state.finish_effects(events)
         };
         self.sync_room_spec_perms(room_id);
         if events.is_empty() {
@@ -3125,8 +3216,7 @@ impl IdentityCore {
                     .collect()
             })
             .unwrap_or_default();
-        for event in events {
-            let body = event.frame();
+        for body in events {
             for ticket in &recipients {
                 self.deliver(*ticket, vec![body.clone()])?;
             }
@@ -3163,6 +3253,7 @@ impl IdentityCore {
             let Some(room) = self.rooms.get_mut(room_id) else {
                 continue;
             };
+            let mut observer_stops = Vec::new();
             let toggles = self.combat_buffs.get(&room_id).map(|state| &state.toggles);
             let mut bodies: Vec<_> = crate::arena_emp_silence::RoomEmpSilence::tick(room, now)
                 .into_iter()
@@ -3174,16 +3265,21 @@ impl IdentityCore {
                 }
                 let guid = member.player.id.get() as u64;
                 for (block_guid, state) in &mut member.skills {
-                    if let Some(body) = state.take_emp_cooldown_start(now, *block_guid) {
-                        // The archived owner received Game1044 followed by
-                        // Game352 for this block on the same phase edge.
-                        let finish = crate::arena::combat::block_message(352, *block_guid);
-                        deliveries.push((*ticket, vec![body, finish]));
-                    }
                     if state.take_timed_skill_finish(now) {
+                        if state.broadcast_phase_stop() {
+                            observer_stops.push((*ticket, crate::arena::combat::block_message(367, *block_guid)));
+                        }
+                        let mut frames = Vec::new();
+                        if let Some(cd) = state.timed_release_cooldown(now) {
+                            frames.push(crate::arena_messages::skill_cd_start(
+                                *block_guid,
+                                cd,
+                            ));
+                        }
+                        frames.push(crate::arena::combat::block_message(352, *block_guid));
                         deliveries.push((
                             *ticket,
-                            vec![crate::arena::combat::block_message(352, *block_guid)],
+                            frames,
                         ));
                     }
                     let key = (room_id, guid, *block_guid);
@@ -3196,6 +3292,13 @@ impl IdentityCore {
                         ));
                     }
                     next.insert(key, in_cd);
+                }
+            }
+            for (owner, stop) in observer_stops {
+                for (ticket, member) in &room.members {
+                    if *ticket != owner && member.entered && !member.dismantled {
+                        deliveries.push((*ticket, vec![stop.clone()]));
+                    }
                 }
             }
             if bodies.is_empty() {
@@ -3414,6 +3517,7 @@ impl IdentityCore {
         &mut self,
         player: PlayerId,
         stage: TicketStage,
+        access: AccessKind,
         client_ip: Option<IpAddr>,
     ) -> Result<[u8; 32], IdentityError> {
         let mut ticket = [0u8; 32];
@@ -3422,6 +3526,7 @@ impl IdentityCore {
             ticket,
             TicketGrant {
                 player,
+                access,
                 stage,
                 client_ip,
             },
@@ -3434,7 +3539,7 @@ impl IdentityCore {
         raw: &[u8],
         stage: TicketStage,
         bound_player: Option<PlayerId>,
-    ) -> Result<([u8; 32], PlayerId, Option<IpAddr>), IdentityError> {
+    ) -> Result<([u8; 32], PlayerId, Option<IpAddr>, AccessKind), IdentityError> {
         let ticket: [u8; 32] = raw.try_into().map_err(|_| IdentityError::InvalidTicket)?;
         let grant = *self
             .tickets
@@ -3444,7 +3549,7 @@ impl IdentityCore {
             return Err(IdentityError::InvalidTicket);
         }
         self.enabled(grant.player)?;
-        Ok((ticket, grant.player, grant.client_ip))
+        Ok((ticket, grant.player, grant.client_ip, grant.access))
     }
 
     fn random_login_id() -> Result<u64, IdentityError> {
@@ -3514,6 +3619,17 @@ impl IdentityCore {
             return Ok(output);
         }
         let binding = connection.game_binding.ok_or(IdentityError::WrongPhase)?;
+        // A shot can arrive after the deadline but before the next room tick.
+        if let Some(trial) = self.game_sessions.get(&binding.ticket)
+            .and_then(Option::as_ref)
+            .filter(|game| game.generation == binding.generation)
+            .and_then(|game| game.trial.as_ref())
+        {
+            let now_ms = unix_millis()?;
+            if trial.combat_expired(now_ms) {
+                self.tick_stage_clocks(now_ms)?;
+            }
+        }
         // The outer identity lock covers this temporary take. The map node and
         // its allocation stay in place, so a gameplay message does not churn
         // `BTreeMap` storage before and after every handler.
@@ -3535,6 +3651,9 @@ impl IdentityCore {
             .get_mut(&binding.ticket)
             .ok_or(IdentityError::WrongPhase)?;
         *slot = Some(game);
+        if message_id == 4 && result.is_ok() {
+            self.sync_lobby_population(Some(binding.ticket))?;
+        }
         self.flush_private_kicks()?;
         result
     }
@@ -3586,6 +3705,21 @@ impl IdentityCore {
 
         let guid = game.player.get() as u64;
         let now = unix_millis()?;
+        if matches!(message_id, messages::S_PLAYER_CHAT | messages::S_PLAYER_COMBAT_CHAT) {
+            if let Some(room_id) = self.active_lobby_room_id(game)?
+                && let Some(until) = self.room_mutes.get(&(room_id, guid)).copied()
+                && until > Instant::now()
+            {
+                let seconds = until
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .saturating_add(1)
+                    .min(u64::from(u32::MAX)) as u32;
+                return Ok(Some(vec![encoded_response(
+                    penalty_gate::gm_sync_frame(penalty_gate::now_seconds(), seconds),
+                )]));
+            }
+        }
         let social_result = match self.social.as_mut() {
             Some(social) => Some(social.handle(guid, message_id, payload, now)),
             None => None,
@@ -3915,7 +4049,7 @@ impl IdentityCore {
                     .store
                     .account_inventory(player)
                     .map_err(IdentityError::Store)?;
-                let blocks = crate::players::module_catalog_ids(&inventory, &self.catalog);
+                let blocks = crate::players::original_module_catalog_ids(&inventory, &self.catalog);
                 frames.push(
                     crate::economy_messages::encode_block_unlock_sync(&blocks)
                         .map_err(|_| IdentityError::Protocol)?,
@@ -4083,7 +4217,7 @@ impl IdentityCore {
                     .store
                     .account_inventory(game.player)
                     .map_err(IdentityError::Store)?;
-                let blocks = crate::players::module_catalog_ids(&inventory, &self.catalog);
+                let blocks = crate::players::original_module_catalog_ids(&inventory, &self.catalog);
                 frames.push(
                     crate::economy_messages::encode_block_unlock_sync(&blocks)
                         .map_err(|_| IdentityError::Protocol)?,
@@ -4202,7 +4336,7 @@ impl IdentityCore {
                     .store
                     .account_inventory(player)
                     .map_err(IdentityError::Store)?;
-                let blocks = crate::players::module_catalog_ids(&inventory, &self.catalog);
+                let blocks = crate::players::original_module_catalog_ids(&inventory, &self.catalog);
                 frames.push(
                     crate::economy_messages::encode_block_unlock_sync(&blocks)
                         .map_err(|_| IdentityError::Protocol)?,
@@ -4789,10 +4923,19 @@ impl IdentityCore {
         join.extend(crate::fields::encode_u64(invite.room_id));
         join.extend(crate::fields::encode_u64(invite.seat));
         join.push(0);
-        let frames = match self.game_join_room(game, &join) {
+        if game.lobby_room_return.is_some() {
+            return Ok(failure());
+        }
+        let frames = match self.game_join_room_request(game, &join) {
             Ok(frames) => frames,
             Err(_) => return Ok(failure()),
         };
+        if matches!(game.lobby_room_return, Some(LobbyRoomReturn::Join(_))) {
+            // Keep the invitation pending during the scene hand-off. Re-check
+            // its recipient and expiry when the home scene is acknowledged.
+            game.lobby_room_return = Some(LobbyRoomReturn::Invite(session));
+            return Ok(frames);
+        }
         let joined = frames.iter().any(|frame| {
             crate::wire::decode_message_id(&frame.body).is_some_and(|(id, _)| id == 1430)
         });
@@ -4904,7 +5047,14 @@ impl IdentityCore {
             }
             if message_id == crate::client_gameplay::MSG_SYNC_CLIENT_PHYSICS
                 && live_stage_member && !game.leaving_arena
-                && game.trial.as_ref().is_some_and(|trial| matches!(trial.stage(), crate::trial::DELETE_STAGE_ID | crate::trial::LEAP_STAGE_ID))
+                && game.trial.as_ref().is_some_and(|trial| {
+                    matches!(
+                        trial.stage(),
+                        crate::trial::DELETE_STAGE_ID
+                            | crate::trial::LEAP_STAGE_ID
+                            | crate::trial::CAMOUFLAGE_STAGE_ID
+                    )
+                })
             {
                 output.extend(self.advance_course(game)?);
             }
@@ -4975,7 +5125,12 @@ impl IdentityCore {
         )
         .map_err(IdentityError::Store)?;
         let mut output = if let Some(messages) = account_output {
-            messages.into_iter().map(encoded_response).collect()
+            let mut frames: Vec<_> = messages.into_iter().map(encoded_response).collect();
+            if message_id == 4815 {
+                self.refresh_social_profile(game.player)?;
+                frames.push(self.profile_portrait_frame(game.player)?);
+            }
+            frames
         } else if let Some(output) = self
             .game_social_message(game, message_id, payload)
             .unwrap_or_else(|error| {
@@ -4990,6 +5145,8 @@ impl IdentityCore {
             match message_id {
                 4 => self.game_scene_loaded(game, payload),
                 1605 => self.game_player_detail(game, payload),
+                4674 | 4862 | 1704 => self.career_reply(game.player, message_id, payload),
+                1619 => self.profile_rename(game.player, game.client_ip, payload),
                 1040 => Self::game_engine_version(game, payload),
                 1716 => self.game_settings(game, payload),
                 1841 | 1845 | 1847 => self.game_guide_event(game, message_id, payload),
@@ -5007,6 +5164,8 @@ impl IdentityCore {
                 4657 => Self::game_test_drive(game, payload),
                 4655 => self.game_combat_garage(game, payload),
                 4651 | 4673 | 4675 | 3950 => self.game_select_blueprint(game, message_id, payload),
+                4842 => self.game_race_room_switch_settings(game, payload),
+                4849 => self.game_create_race_room(game, payload),
                 4850..=4852 => self.game_observe(game, message_id, payload),
                 4853 => self.game_set_spectate_target(game, payload),
                 4854 if payload.is_empty() => Ok(Vec::new()),
@@ -5056,7 +5215,7 @@ impl IdentityCore {
                 // Infinite-arena control messages: settle request, tank-plan
                 // switch and the client revive request / self destruct.
                 4991 | 4990 | 3022 | 3046 | 3026 => {
-                    self.game_arena_rules(game, message_id, payload)
+                    self.game_lobby_challenge_rules(game, message_id, payload)
                 }
                 3027 => self.game_cleanup_self(game, payload),
                 4630 => self.game_stage_play_request(game, payload),
@@ -5064,6 +5223,7 @@ impl IdentityCore {
                 4660 | 4661 => Self::game_stage_cinema(game, message_id, payload),
                 4636 => self.game_stage_record_tank(game, payload),
                 3210 => self.game_create_party(game, payload),
+                3212 => self.game_save_party_blueprint(game, payload),
                 3224 => self.game_save_party(game, payload),
                 3200 => self.game_enter_party_editor(game, payload),
                 3201 => self.game_enter_party(game, payload),
@@ -5077,13 +5237,14 @@ impl IdentityCore {
                 4834 => self.game_leave_room(game, payload),
                 4835 => self.game_query_room_info(game, payload),
                 4837 => self.game_room_switch_seat(game, payload),
+                4838 => self.game_room_kick_player(game, payload),
                 5220 => self.game_switch_watcher(game, payload),
                 3100 => self.game_create_editor_block(game, payload),
                 3114 => self.game_create_editor_item(game, payload),
                 3000 => self.game_save_tank(game, payload),
                 3003 => self.game_editor_request(game, payload),
                 3005 => self.game_close_without_save(game, payload),
-                1021 => self.game_scene_leave(game, payload),
+                1021 => self.game_lobby_challenge_scene_leave(game, payload),
                 1023 => self.game_scene_reenter(game, payload),
                 1200 => self.game_match_request(game, payload),
                 1201 => self.game_match_cancel(game, payload),
@@ -5126,7 +5287,7 @@ impl IdentityCore {
                 }
             }?
         };
-        if message_id == 4002 {
+        if matches!(message_id, 4002 | 4862) {
             // Game4002 is a saved request, but its pose/kinematic replies are
             // live controls and stay outside the replay window.
             for frame in &mut output {
@@ -5265,12 +5426,15 @@ impl IdentityCore {
         self.enabled(game.player)?;
         self.reject_banned(game.player, game.client_ip)?;
         let player = game.player;
+        let access = game.access;
         let awaiting_fresh_lobby = game.fresh_room_resume.is_some();
         let arena = if awaiting_fresh_lobby {
             None
         } else {
             game.arena
         };
+        self.read_admission()?
+            .authorize(access, Attempt::Connection, Some(player))?;
         let spectator_target = arena
             .and_then(|room_id| self.rooms.get(room_id))
             .and_then(|room| room.members.get(&ticket))
@@ -5377,6 +5541,10 @@ impl IdentityCore {
                     )));
                 }
             }
+        }
+        if let Some(room_id) = arena {
+            output.extend(self.rotary_snapshot_frames(room_id, Instant::now())?
+                .into_iter().map(encoded_response));
         }
         if room_watcher {
             let room_id = arena.ok_or(IdentityError::WrongPhase)?;
@@ -5510,18 +5678,35 @@ impl IdentityCore {
         let _old_ticket = input.bytes()?;
         input.finish()?;
 
+        let parsed = local_auth_info(&auth_info)?;
+        let (access, attempt, player) = self.classify_auth(&parsed)?;
+        let admission = self.read_admission()?;
+        match admission.authorize(access, attempt, player) {
+            Ok(()) => {}
+            Err(IdentityError::Admission(message)) => {
+                return Ok(vec![auth_error_frame(&message)?]);
+            }
+            Err(error) => return Err(error),
+        }
         let policy = penalty_gate::login_policy(self.penalties.path());
         if policy.verification_required {
-            // The original auth group has no verification-code request field
-            // (only the invite-code flow), so the gate fails closed instead of
-            // pretending the check passed.
-            eprintln!(
-                "login policy: verification_required is set but the auth protocol has no verification request"
-            );
-            return Ok(vec![auth_error_frame("verification_required")?]);
+            match crate::registration_invites::login_codes::has_active(self.penalties.path()) {
+                Ok(true) => return self.request_auth_invite(connection, auth_info),
+                Ok(false) => return Ok(vec![auth_error_frame("请先向服主领取一次性登录验证码")?]),
+                Err(error) => {
+                    eprintln!("Login verification unavailable: {error}");
+                    return Ok(vec![auth_error_frame("登录验证暂不可用")?]);
+                }
+            }
         }
-        let needs_registration_invite = matches!(local_auth_info(&auth_info)?,
-            AuthInfo::Account { register: true, registration_invite: None, .. }) && !policy.allow_register;
+        let needs_registration_invite = matches!(
+            &parsed,
+            AuthInfo::Account {
+                register: true,
+                registration_invite: None,
+                ..
+            }
+        ) && !policy.allow_register;
         if policy.invite_code_required || needs_registration_invite {
             return self.request_auth_invite(connection, auth_info);
         }
@@ -5530,6 +5715,7 @@ impl IdentityCore {
                 self.request_auth_invite(connection, auth_info)
             }
             Err(IdentityError::InvalidRegistrationInvite) => Ok(vec![auth_error_frame("invalid_registration_invite")?]),
+            Err(IdentityError::Admission(message)) => Ok(vec![auth_error_frame(&message)?]),
             result => result,
         }
     }
@@ -5559,11 +5745,34 @@ impl IdentityCore {
         auth_info: &[u8],
         registration_invite: Option<&str>,
     ) -> Result<Vec<ClearFrame>, IdentityError> {
-        let player = match local_auth_info(auth_info)? {
+        let parsed = local_auth_info(auth_info)?;
+        let (access, attempt, player) = self.classify_auth(&parsed)?;
+        let admission = self.read_admission()?;
+        admission.authorize(access, attempt, player)?;
+        let player = match parsed {
             AuthInfo::Local(player, credential) => {
-                self.store
-                    .authenticate(player, &credential)
-                    .map_err(auth_error)?;
+                use crate::online_rooms::guest::GuestAuth;
+                let guest = match self.lobby.as_ref() {
+                    Some(lobby) => lobby
+                        .authenticate_online_guest(player, credential.as_bytes())
+                        .map_err(|error| {
+                            eprintln!("guest authentication storage error: {error}");
+                            IdentityError::InvalidCredential
+                        })?,
+                    None => GuestAuth::NotGuest,
+                };
+                match guest {
+                    GuestAuth::NotGuest => {
+                        self.store.authenticate(player, &credential).map_err(auth_error)?;
+                    }
+                    GuestAuth::Denied => return Err(IdentityError::InvalidCredential),
+                    GuestAuth::Accepted => {
+                        if !self.store.load(player).map_err(auth_error)?.enabled {
+                            return Err(IdentityError::PlayerDisabled);
+                        }
+                    }
+                }
+                admission.authorize(access, Attempt::Authentication, Some(player))?;
                 player
             }
             AuthInfo::Account {
@@ -5579,17 +5788,31 @@ impl IdentityCore {
                 } else {
                     self.store.login_account(&email, &password)
                 };
-                account.map_err(auth_error)?.id
+                let account = account.map_err(auth_error)?;
+                admission.authorize(
+                    AccessKind::Account,
+                    Attempt::Authentication,
+                    Some(account.id),
+                )?;
+                account.id
             }
         };
         // The Auth socket owns the only trustworthy address at this point.
         // `complete_auth` runs before any client-declared login IP exists.
         self.reject_banned(player, connection.peer_ip)?;
         let verified = if let Some(ticket) = connection.pending_auth_ticket.take() {
-            self.tickets.insert(ticket, TicketGrant { player, stage: TicketStage::Auth, client_ip: None });
+            self.tickets.insert(
+                ticket,
+                TicketGrant {
+                    player,
+                    access,
+                    stage: TicketStage::Auth,
+                    client_ip: None,
+                },
+            );
             None
         } else {
-            let ticket = self.issue_ticket(player, TicketStage::Auth, None)?;
+            let ticket = self.issue_ticket(player, TicketStage::Auth, access, None)?;
             let ticket_field = fields::encode_bytes(&ticket).map_err(|_| IdentityError::Protocol)?;
             Some(response(204, ticket_field)?)
         };
@@ -5614,23 +5837,33 @@ impl IdentityCore {
         }
         let code = String::from_utf8(raw_code).map_err(|_| IdentityError::Protocol)?;
         let policy = penalty_gate::login_policy(self.penalties.path());
-        if policy.verification_required {
-            eprintln!(
-                "login policy: verification_required is set but the auth protocol has no verification request"
-            );
-            return Ok(vec![auth_error_frame("verification_required")?]);
-        }
         let pending = connection
             .pending_auth
             .clone()
             .ok_or(IdentityError::WrongPhase)?;
-        let registration_invite_required = matches!(local_auth_info(&pending)?,
-            AuthInfo::Account { register: true, registration_invite: None, .. }) && !policy.allow_register;
+        let pending_parsed = local_auth_info(&pending)?;
+        let (access, attempt, player) = self.classify_auth(&pending_parsed)?;
+        let admission = self.read_admission()?;
+        match admission.authorize(access, attempt, player) {
+            Ok(()) => {}
+            Err(IdentityError::Admission(message)) => {
+                return Ok(vec![auth_error_frame(&message)?]);
+            }
+            Err(error) => return Err(error),
+        }
+        let registration_invite_required = matches!(
+            &pending_parsed,
+            AuthInfo::Account {
+                register: true,
+                registration_invite: None,
+                ..
+            }
+        ) && !policy.allow_register;
         let login_verified = connection.pending_login_invite.as_deref()
             .is_some_and(|previous| policy.invite_code_ok(previous));
         if policy.invite_code_required && !login_verified {
             if policy.invite_code_ok(&code) {
-                if registration_invite_required {
+                if registration_invite_required || policy.verification_required {
                     connection.pending_login_invite = Some(code);
                     return Ok(vec![invite_code_result_frame(true, "")?, response(228, Vec::new())?]);
                 }
@@ -5640,6 +5873,30 @@ impl IdentityCore {
                     return Err(IdentityError::InvalidCredential);
                 }
                 return Ok(vec![invite_code_result_frame(false, "登录邀请码无效")?]);
+            }
+        }
+        if policy.verification_required && !connection.pending_verification
+            .is_some_and(|deadline| deadline > std::time::Instant::now())
+        {
+            match crate::registration_invites::login_codes::consume(self.penalties.path(), &code) {
+                Ok(true) if registration_invite_required => {
+                    connection.pending_verification = Some(
+                        std::time::Instant::now() + std::time::Duration::from_secs(300)
+                    );
+                    return Ok(vec![invite_code_result_frame(true, "请输入注册邀请")?, response(228, Vec::new())?]);
+                }
+                Ok(true) => {}
+                Ok(false) => {
+                    connection.invite_attempts = connection.invite_attempts.saturating_add(1);
+                    if connection.invite_attempts >= 8 {
+                        return Err(IdentityError::InvalidCredential);
+                    }
+                    return Ok(vec![invite_code_result_frame(false, "一次性登录验证码无效或已过期")?]);
+                }
+                Err(error) => {
+                    eprintln!("Login verification unavailable: {error}");
+                    return Ok(vec![auth_error_frame("登录验证暂不可用")?]);
+                }
             }
         }
         let invite = registration_invite_required.then_some(code.as_str());
@@ -5655,10 +5912,14 @@ impl IdentityCore {
             Err(IdentityError::RegistrationInviteRequired) => {
                 return Ok(vec![invite_code_result_frame(false, "请输入注册邀请码")?]);
             }
+            Err(IdentityError::Admission(message)) => {
+                return Ok(vec![auth_error_frame(&message)?]);
+            }
             Err(error) => return Err(error),
         };
         connection.pending_auth = None;
         connection.pending_login_invite = None;
+        connection.pending_verification = None;
         let mut output = vec![invite_code_result_frame(true, "")?];
         output.extend(completed);
         Ok(output)
@@ -5679,7 +5940,7 @@ impl IdentityCore {
         let _version = input.u64()?;
         let raw_ticket = input.bytes()?;
         input.finish()?;
-        let (auth_ticket, player, _) =
+        let (auth_ticket, player, _, access) =
             self.ticket_for(&raw_ticket, TicketStage::Auth, connection.player)?;
 
         let ip = fields::encode_string(self.config.login_ip.as_bytes())
@@ -5687,6 +5948,7 @@ impl IdentityCore {
         let next_ticket = self.issue_ticket(
             player,
             TicketStage::Login,
+            access,
             connection.peer_ip.or(connection.client_ip),
         )?;
         let mut reply = fields::encode_bytes(&next_ticket).map_err(|_| IdentityError::Protocol)?;
@@ -5732,13 +5994,14 @@ impl IdentityCore {
         }
         let request =
             login_messages::decode_verify_ticket(payload).map_err(|_| IdentityError::Protocol)?;
-        let (ticket, player, _) =
+        let (ticket, player, _, access) =
             self.ticket_for(&request.ticket, TicketStage::Login, connection.player)?;
         self.reject_banned(player, connection.client_ip)?;
         let body = login_messages::encode_login_succ(player.get() as u64)
             .map_err(|_| IdentityError::Protocol)?;
         self.tickets.remove(&ticket);
         connection.player = Some(player);
+        connection.access = Some(access);
         connection.phase = Phase::LoginAwaitChar;
         Ok(vec![encoded_response(body)])
     }
@@ -5753,6 +6016,7 @@ impl IdentityCore {
         }
         login_messages::decode_login_char(payload).map_err(|_| IdentityError::Protocol)?;
         let player = connection.player.ok_or(IdentityError::WrongPhase)?;
+        let access = connection.access.ok_or(IdentityError::WrongPhase)?;
         self.enabled(player)?;
         self.reject_banned(player, connection.client_ip)?;
         // Login succeeded. The verified login messages carry protocol/version,
@@ -5770,6 +6034,7 @@ impl IdentityCore {
                 login_id,
                 game_index,
             },
+            access,
             connection.client_ip,
         )?;
         let body = login_messages::encode_shake_hand_succ(&ShakeHandSucc {
@@ -5813,7 +6078,7 @@ impl IdentityCore {
         let login_id = input.u64()?;
         input.finish()?;
 
-        let (ticket, player, client_ip) = self.ticket_for(
+        let (ticket, player, client_ip, access) = self.ticket_for(
             &raw_ticket,
             TicketStage::Game {
                 login_id,
@@ -5822,6 +6087,8 @@ impl IdentityCore {
             connection.player,
         )?;
         self.reject_banned(player, client_ip)?;
+        self.read_admission()?
+            .authorize(access, Attempt::Connection, Some(player))?;
         let entity = self.store.load(player).map_err(IdentityError::Store)?;
         self.starter_account(player)?;
         self.store
@@ -5854,6 +6121,7 @@ impl IdentityCore {
         output.extend(scene.into_iter().map(encoded_response));
         output.extend(season.into_iter().map(encoded_response));
         output.extend(account.into_iter().map(encoded_response));
+        output.push(self.profile_portrait_frame(player)?);
         output.extend(notices.into_iter().map(encoded_response));
         if !self
             .store
@@ -5917,6 +6185,7 @@ impl IdentityCore {
             game.outbox = Some(std::sync::Arc::clone(&connection.outbox));
             game.connection_ticket = ticket;
             game.client_ip = client_ip;
+            game.access = access;
             game.generation += 1;
             game.phase = Phase::GameLoading;
             game.next_sequence = 1;
@@ -5946,6 +6215,7 @@ impl IdentityCore {
                 ticket,
                 Some(GameSession {
                     player,
+                    access,
                     ticket,
                     connection_ticket: ticket,
                     client_ip,
@@ -5988,6 +6258,14 @@ impl IdentityCore {
         match self.game_moments_unread_frames(player) {
             Ok(notices) => output.extend(notices),
             Err(error) => eprintln!("game sign-in could not read community badges: {error}"),
+        }
+        let rules = crate::server_rules::Rules::read(self.store.embedded_admin_connection())
+            .map_err(|error|IdentityError::Store(PlayerStoreError::Storage(error)))?;
+        self.rooms.set_damage_policy(rules.pvp, rules.creative_duel_only);
+        if !rules.motd.is_empty() {
+            let message = format!("{}  {}", rules.server_name, rules.motd);
+            output.extend(self.online_reply(player.get() as u64,
+                serde_json::json!({"event":"online_notice","message":message}))?);
         }
         // Sent after the social/group 1502 so the admin record is the last
         // relation payload applied at login.
@@ -6188,6 +6466,10 @@ impl IdentityCore {
         }
         if let Some(LobbyRoomReturn::Join(payload)) = room_return.as_ref() {
             output.extend(self.game_join_room(game, payload)?);
+        } else if let Some(LobbyRoomReturn::Invite(session)) = room_return.as_ref() {
+            let mut feedback = fields::encode_u64(*session);
+            feedback.push(1);
+            output.extend(self.client_room_invite_feedback(game, &feedback)?);
         } else if let Some(LobbyRoomReturn::Spectator(room_id)) = room_return {
             if let Some(lobby) = self.lobby.as_ref() {
                 lobby
@@ -6324,13 +6606,14 @@ impl IdentityCore {
                 output.extend(room.bots.entry_frames(&self.config.combat)
                     .map_err(|_| IdentityError::Protocol)?.into_iter().map(encoded_response));
                 output.extend(room.bots.initial_physics_frames_for(&[guid]).into_iter().map(encoded_response));
-                if trial.stage() == crate::trial::EMP_STAGE_ID {
-                    output.extend(room.bots.stage_shield_frames(guid).into_iter().map(encoded_response));
-                }
             }
         }
         if let Some(LobbyRoomReturn::Match(match_type)) = room_return {
-            output.extend(self.start_requested_match(game, match_type)?);
+            if let Some(frames) = self.start_lobby_challenge(game, match_type)? {
+                output.extend(frames);
+            } else {
+                output.extend(self.start_requested_match(game, match_type)?);
+            }
         }
         Ok(output)
     }
@@ -6426,9 +6709,9 @@ impl IdentityCore {
             "blueprint_sync garage_mode={mode} record_count={}",
             records.len()
         );
-        let body = crate::blueprints::encode_sync_blueprints(mode, &records)
+        let pages = crate::blueprints::sync_pages(mode, &records)
             .map_err(|_| IdentityError::Protocol)?;
-        Ok(vec![encoded_response(body)])
+        Ok(pages.into_iter().map(encoded_response).collect())
     }
 
     /// Unimplemented game messages are logged once per id per process. The
@@ -6526,10 +6809,7 @@ impl IdentityCore {
                 .get(room_id)
                 .and_then(|room| room.members.get(&game.ticket))
         {
-            frames.extend(crate::arena::combat::shield_spawn_frames(
-                game.player.get() as u64,
-                &member.plan,
-            ));
+            frames.extend(member.combat_snapshot(false));
         }
         game.phase = Phase::GameLoading;
         let mut output = vec![response(220, Vec::new())?];
@@ -6658,8 +6938,14 @@ impl IdentityCore {
         else {
             return Ok(None);
         };
-        let blocks = PartyCircuit::decode_blocks(&row.blocks).ok_or(IdentityError::Protocol)?;
-        let items = PartyCircuit::decode_items(&row.items).ok_or(IdentityError::Protocol)?;
+        let mut blocks = PartyCircuit::decode_blocks(&row.blocks).ok_or(IdentityError::Protocol)?;
+        let mut items = PartyCircuit::decode_items(&row.items).ok_or(IdentityError::Protocol)?;
+        for block in &mut blocks {
+            block.guid = PartyCircuit::entity_guid(block.guid);
+        }
+        for item in &mut items {
+            item.guid = PartyCircuit::entity_guid(item.guid);
+        }
         let record = PartyRecord {
             party_id: row.party_id,
             owner: row.owner,
@@ -6727,6 +7013,9 @@ impl IdentityCore {
                 )
                 .map_err(|_| IdentityError::Protocol)?,
             ));
+            let selections = self.store.party_selections(record.party_id)
+                .map_err(IdentityError::Store)?;
+            output.push(Self::party_selection_frame(&selections)?);
         }
         Ok(output)
     }
@@ -6805,8 +7094,12 @@ impl IdentityCore {
             return Err(IdentityError::WrongPhase);
         }
         let mut output = self.party_sync_frames(game.player, &record, true)?;
+        let circuit_scene = (record.editor_match_type == 3016)
+            .then(|| u16::try_from(record.scene_type))
+            .transpose()
+            .map_err(|_| IdentityError::Protocol)?;
         game.party_editor = Some(record.party_id);
-        let frames = self.game_match_enter(game, 2001, Some((record.party_id, None, None)))?;
+        let frames = self.game_match_enter(game, 2001, Some((record.party_id, circuit_scene, None)))?;
         let cleared = frames
             .iter()
             .any(|frame| frame.body == crate::arena_messages::encode_matching_clear());
@@ -7001,7 +7294,7 @@ impl IdentityCore {
             return Ok(Vec::new());
         }
         let block = CircuitBlock {
-            guid: circuit.next_guid(),
+            guid: PartyCircuit::entity_guid(circuit.next_guid()),
             ..request.block_info
         };
         if circuit.add_block(block.clone()).is_err() {
@@ -7054,7 +7347,7 @@ impl IdentityCore {
             return Ok(Vec::new());
         }
         let item = PartyItem {
-            guid: circuit.next_guid(),
+            guid: PartyCircuit::entity_guid(circuit.next_guid()),
             ..request.item_info
         };
         if circuit.add_item(item.clone()).is_err() {
@@ -7218,6 +7511,18 @@ impl IdentityCore {
         };
         let plan = if let Some(plan) = shop_plan.or(tutorial_plan) {
             plan
+        } else if match_type == 402
+            && self.native_physics_qa.is_some_and(|qa| qa.venture_preview(game.player))
+        {
+            // A synthetic account can preview its isolated garage-16 tests
+            // in an otherwise empty showroom. No public garage policy changes.
+            let slot = self.store.selected_blueprint(game.player, 16)
+                .map_err(IdentityError::Store)?.ok_or(IdentityError::Protocol)?;
+            let preview = self.stored_plan(game.player, slot)?;
+            if !preview.name.starts_with(b"QA-venture-") || !(1601..=1630).contains(&slot) {
+                return Err(IdentityError::Protocol);
+            }
+            preview
         } else if let Some((game_type, default_garage, allowed)) = training {
             let garage = game
                 .creative_garage
@@ -7246,6 +7551,22 @@ impl IdentityCore {
                     crate::trial_messages::StaticBlueprintData::from_blueprint(&plan)
                 }
             }
+        } else if match_type == 2001 && matches!(editor_party, Some((_, Some(_), _))) {
+            // info_gameplay_circuit_cfg.INIT_TANK_CFG. The temporary slot
+            // selects garage 13 (circuit) without replacing a saved car.
+            let mut circuit = crate::world::recovered_tank_blueprint(55040)
+                .ok_or(IdentityError::Protocol)?;
+            circuit.id = 1301;
+            // QA only: the stock circuit has 4140. The alternative 3404142
+            // has identical attachment points but a distinct circuit skill.
+            if self.native_physics_qa.is_some_and(|qa| qa.player == game.player)
+                && std::env::var_os("MU_QA_CIRCUIT_3404142").as_deref() == Some(std::ffi::OsStr::new("1"))
+            {
+                let gun = circuit.plan.iter_mut().find(|block| block.block_type == 4140)
+                    .ok_or(IdentityError::Protocol)?;
+                gun.block_type = 3404142;
+            }
+            circuit
         } else if identity_football_garage::is_football_match(match_type, editor_party.is_some()) {
             self.football_blueprint(game.player, None)?.plan
         } else if editor_party.is_some() {
@@ -7278,6 +7599,12 @@ impl IdentityCore {
         // the starter plan can be empty; every entry path must bind the same
         // recovered weapon rows before the Game1000 frame is built.
         let plan = self.bind_combat_entry_plan(plan);
+        if !self.rotary_enabled() && identity_rotary::has_static_rotary(&plan) {
+            return Ok(vec![
+                identity_rotary::rotary_error(identity_rotary::ROTARY_DISABLED_MESSAGE)?,
+                encoded_response(crate::arena_messages::encode_matching_clear()),
+            ]);
+        }
         if let Some(room) = &selected_room {
             let scene_plan = crate::arena::instantiate_blueprint(&plan);
             let load = crate::lobby_rooms::blueprint_load(&self.config.combat, &scene_plan);
@@ -7624,6 +7951,12 @@ impl IdentityCore {
             }
         };
         let plan = self.bind_combat_entry_plan(plan);
+        if !self.rotary_enabled() && identity_rotary::has_static_rotary(&plan) {
+            return Ok(vec![
+                identity_rotary::rotary_error(identity_rotary::ROTARY_DISABLED_MESSAGE)?,
+                encoded_response(crate::capture_spectator::encode_room_operation_failure(4832)),
+            ]);
+        }
         let player = self.store.load(game.player).map_err(IdentityError::Store)?;
         let arena_id = match self.rooms.join_lobby_room(
             room,
@@ -7763,6 +8096,9 @@ impl IdentityCore {
                 &ban_type_ids,
             )
             .map_err(IdentityError::Store)?;
+        // A deleted custom room's number may be used again by the store.
+        self.room_join_grants.retain(|(id, _), _| *id != room.id);
+        self.room_mutes.retain(|(id, _), _| *id != room.id);
         lobby
             .enter_room(game.player, &game.ticket, room.id)
             .map_err(IdentityError::Store)?;
@@ -7975,6 +8311,14 @@ impl IdentityCore {
             crate::capture_spectator::encode_room_left(),
         ));
         if let Some(room_id) = room_id {
+            let actor = game.player.get() as u64;
+            match crate::online_rooms::native_left(self.store.path(), room_id, actor) {
+                Ok(true) => output.extend(self.online_reply(actor, serde_json::json!({
+                    "event":"online_room_left", "room_id":room_id.to_string(),
+                }))?),
+                Ok(false) => {}
+                Err(error) => eprintln!("online seat release failed for room {room_id}: {error}"),
+            }
             output.extend(self.broadcast_room_state(
                 room_id,
                 crate::capture_spectator::ROOM_SYNC_ON_BACK_TO_LOBBY,
@@ -8199,6 +8543,13 @@ impl IdentityCore {
                 )]);
             }
         };
+        if !self.rotary_room_compatible(arena_id, game.ticket, None)? {
+            self.rooms.leave(arena_id, game.ticket);
+            return Ok(vec![
+                identity_rotary::rotary_error("房间成员的转轴能力不兼容")?,
+                encoded_response(crate::capture_spectator::encode_room_operation_failure(2903)),
+            ]);
+        }
         {
             let room = self
                 .rooms
@@ -8354,6 +8705,27 @@ impl IdentityCore {
         game: &mut GameSession,
     ) -> Result<Vec<ClearFrame>, IdentityError> {
         let room_id = game.arena.ok_or(IdentityError::WrongPhase)?;
+        let member_uses_rotary = self
+            .rooms
+            .get(room_id)
+            .and_then(|room| room.members.get(&game.ticket))
+            .is_some_and(|member| identity_rotary::has_rotary(&member.plan));
+        if member_uses_rotary && !self.rotary_enabled() {
+            self.rooms.leave(room_id, game.ticket);
+            game.arena = None;
+            return Ok(vec![
+                identity_rotary::rotary_error(identity_rotary::ROTARY_DISABLED_MESSAGE)?,
+                encoded_response(crate::arena_messages::encode_matching_clear()),
+            ]);
+        }
+        if !self.rotary_room_compatible(room_id, game.ticket, None)? {
+            self.rooms.leave(room_id, game.ticket);
+            game.arena = None;
+            return Ok(vec![
+                identity_rotary::rotary_error("房间成员的转轴能力不兼容")?,
+                encoded_response(crate::arena_messages::encode_matching_clear()),
+            ]);
+        }
         let starter_skill_marker = self.arena_starter_skill_marker(game.player, room_id)?;
         let room = self.rooms.get(room_id).ok_or(IdentityError::WrongPhase)?;
         let member = room
@@ -8404,7 +8776,18 @@ impl IdentityCore {
             .get_mut(&game.ticket)
             .ok_or(IdentityError::WrongPhase)?;
         member.ready = true;
-        if pk_scene {
+        let mut player_pose = player_pose;
+        if !member.entered && !pk_scene && experimental_pose.is_none() {
+            let initial = room.world.initial_snapshot();
+            let (pos, rotation) = player_pose.unwrap_or((initial.pos, initial.rotation));
+            let raised = identity_repair::skywalker_spawn(
+                pos, &member.plan, &self.config.combat, room.geometry.as_deref(),
+            );
+            if raised != pos {
+                player_pose = Some((raised, rotation));
+            }
+        }
+        if pk_scene || (!member.entered && player_pose.is_some()) {
             if let Some((position, rotation)) = player_pose {
                 member.snapshot.pos = position;
                 member.snapshot.rotation = rotation;
@@ -8428,10 +8811,7 @@ impl IdentityCore {
             .map_err(|_| IdentityError::Protocol)?;
         let mut frames = frames;
         if let Some(member) = room.members.get(&game.ticket) {
-            frames.extend(crate::arena::combat::shield_spawn_frames(
-                player_guid,
-                &member.plan,
-            ));
+            frames.extend(member.combat_snapshot(false));
         }
         game.scene_id = room.scene_id();
         game.phase = Phase::GameLoading;
@@ -8510,7 +8890,9 @@ impl IdentityCore {
             .get_mut(&game.ticket)
             .ok_or(IdentityError::WrongPhase)?;
         if let Some((position, rotation)) = capture_spawn {
-            member.snapshot.pos = position;
+            member.snapshot.pos = identity_repair::skywalker_spawn(
+                position, &member.plan, &self.config.combat, room.geometry.as_deref(),
+            );
             member.snapshot.rotation = rotation;
             member.snapshot.velocity = [0.0; 3];
             member.snapshot.angular_velocity = [0.0; 3];
@@ -8549,21 +8931,15 @@ impl IdentityCore {
             )
             .map_err(|_| IdentityError::Protocol)?,
         ];
-        let mut newcomer = crate::arena_messages::remote_tank(member, &self.config.combat)
-            .map_err(|_| IdentityError::Protocol)?;
-        // 208 only hands the viewers a position at frame 0. Without the full
-        // pose (110) a peer that rejoins keeps its remote body on the entry
-        // frame, so the member it just re-created appears parked at the spawn
-        // point until the next 1028 arrives.
-        newcomer.push(crate::arena_messages::physics_full(
-            member.player.id.get() as u64,
-            &member.snapshot,
-        ));
+        let newcomer = Self::remote_peer_entry_frames(member, &self.config.combat, capture_death)?;
         // Provide the owner with the room's initial pose on arena entry.
         output.push(crate::arena_messages::physics_full(
             game.player.get() as u64,
             &member.snapshot,
         ));
+        if !first_entry && capture_death.is_none() {
+            output.extend(member.combat_snapshot(true));
+        }
         // The room owns the persisted creative map. Every scene ACK replays the
         // full block list, so a newcomer receives the same map the room started
         // with and a re-entering member restores it after a client reload.
@@ -8704,6 +9080,7 @@ impl IdentityCore {
             output.extend(room.repair_kit_entry_frames(now));
             output.extend(identity_guide_3604010::entry_frames(room));
             output.extend(identity_cluster_tracker::entry_frames(room));
+            output.extend(room.energy_areas.iter().map(|area| area.start()));
             output.extend(self.bombardments.entry_frames(room_id, room.scene_id()));
             let copy_now = Instant::now();
             output.extend(identity_detector_dispatch::flight_entry_frames(room));
@@ -8774,6 +9151,7 @@ impl IdentityCore {
                 .map_err(|_| IdentityError::Protocol)?,
             );
         }
+        self.configure_race_mode(room_id)?;
         let mode_tick = self.mode_matches.get_mut(&room_id).map(|mode| {
             mode.join(guid);
             if !mode.is_started() {
@@ -8930,20 +9308,37 @@ impl IdentityCore {
                     );
                 }
             }
-        } else if first_entry
-            && self
-                .rooms
-                .get(room_id)
-                .is_some_and(|room| room.match_type() == 700)
+        } else if match_type == 700
+            && self.rooms.get(room_id)
+                .and_then(|room| room.members.get(&game.ticket))
+                .is_some_and(|member| member.participation == crate::arena::Participation::Choosing)
         {
+            // A fresh login can resume a seat before its first 4673. Without
+            // the picker the client shows guns while the room still forbids
+            // firing. Do not reopen it for an active combatant or spectator.
             output.push(crate::arena_messages::select_combat_blueprint(
                 &[17, 4, 1, 18, 10, 5],
                 0.0,
             ));
         }
         if let Some(party_id) = game.party_editor
-            && let Some(record) = self.load_party_record(party_id)?
+            && let Some(mut record) = self.load_party_record(party_id)?
         {
+            // The original race scene supplies its start line as a separate
+            // model. Include its anchor in the entry snapshot, not user saves.
+            if record.editor_match_type == 3016 && record.scene_type == 250
+                && !record.blocks.iter().any(|b| b.type_id == 1)
+            {
+                record.blocks.insert(0, CircuitBlock {
+                    guid: PartyCircuit::entity_guid(0),
+                    type_id: 1,
+                    rot: 0,
+                    local_pos: [0.0; 3],
+                    cells_x: vec![0],
+                    cells_y: vec![0],
+                    cells_z: vec![0],
+                });
+            }
             output.push(
                 crate::party_messages::encode_circuit_detail(&record)
                     .map_err(|_| IdentityError::Protocol)?,
@@ -8960,7 +9355,16 @@ impl IdentityCore {
         // and this member's own still-running 392 force windows. The ACK
         // response shape stays as it is; the snapshot is delivered on the next
         // room tick (the session is taken out of `game_sessions` here).
+        if let Some(placed) = self.skill_placements.get(&room_id) {
+            let room = self.rooms.get(room_id).ok_or(IdentityError::WrongPhase)?;
+            for item in placed.iter().filter(|item| matches!(item.kind,
+                crate::arena_skills::PlacedKind::Projection { .. }))
+            {
+                output.extend(self.projection_schedule.snapshot(room_id, room, item, game.player.get() as u64));
+            }
+        }
         self.entry_state_pending.insert((room_id, game.ticket));
+        output.extend(self.rotary_snapshot_frames(room_id, Instant::now())?);
         Ok(output)
     }
 
@@ -8987,13 +9391,10 @@ impl IdentityCore {
             .map_err(|_| IdentityError::Protocol)?;
         }
         frames.push(crate::arena_messages::physics_full(guid, &peer.snapshot));
-        // Official s4 entry sync: each 7020 block gets `enable=1,status=1.0`,
-        // each 3307010 block `enable=0,status=0.0` until its shared energy
-        // regenerates. Without this the client's `on_all_models_loaded`
-        // leaves ordinary shield colliders disabled.
-        frames.extend(crate::arena::combat::shield_spawn_frames(guid, &peer.plan));
         if let Some((source, _)) = death {
             frames.push(crate::arena_infinite::encode_tank_die(guid, source));
+        } else {
+            frames.extend(peer.combat_snapshot(true));
         }
         Ok(frames)
     }
@@ -9064,6 +9465,7 @@ impl IdentityCore {
             output.extend(room.repair_kit_entry_frames(now));
             output.extend(identity_guide_3604010::entry_frames(room));
             output.extend(identity_cluster_tracker::entry_frames(room));
+            output.extend(room.energy_areas.iter().map(|area| area.start()));
             output.extend(self.bombardments.entry_frames(room_id, room.scene_id()));
             let copy_now = Instant::now();
             output.extend(identity_detector_dispatch::flight_entry_frames(room));
@@ -9504,6 +9906,13 @@ impl IdentityCore {
         let direct_source_matches = source.source_type == crate::arena_infinite::DMG_SRC_SHOT
             && source.player_id != 0
             && source.player_id == outcome.damage_attacker;
+        if source.source_type == crate::arena_infinite::DMG_SRC_SHOT
+            && (direct_source_matches || outcome.shield.is_some())
+            && !outcome.core_broken
+            && !(outcome.broken && crate::arena::combat::is_core(outcome.block_type))
+        {
+            self.apply_tracker_impact(room_id, source, &mut outcome, now)?;
+        }
         let pk_observation = self.capture_pk_1201_batch(
             room_id, &outcome, direct_source_matches, source,
         )?;
@@ -9518,6 +9927,9 @@ impl IdentityCore {
                 .chain(room.pending_blast_hits().map(|hit| (hit, true)))
             {
                 let attacker = if trusted { hit.damage_attacker } else { 0 };
+                if let Some(qa) = self.native_physics_qa {
+                    qa.hit(room, hit, source.weapon_type);
+                }
                 if attacker != 0 && attacker != hit.target && hit.shield.is_none() {
                     let hp = u32::from(hit.before_hp.saturating_sub(hit.after_hp));
                     credit.entry(attacker).or_default().0 += hp;
@@ -9536,9 +9948,6 @@ impl IdentityCore {
         let core_destroyed = outcome.broken && crate::arena::combat::is_core(outcome.block_type);
         let activity_core_destroyed = outcome.core_broken;
         let target = outcome.target;
-        // The destroyed-skill-block Game360 body is delivered with this tick's
-        // shared frames, after the room settled the break.
-        let skill_plan_frame = outcome.skill_plan.take();
         let mode_active = self.mode_matches.contains_key(&room_id);
         let mut deaths = self
             .rooms
@@ -9573,35 +9982,38 @@ impl IdentityCore {
             // Only their own recovered targets change life on a real core break.
             if room.match_type() == 800 {
                 for &victim in &deaths {
-                    let npc = room.bots.entry(victim).map(|entry| entry.npc_id);
-                    if npc == Some(61000)
+                    let Some(npc) = room.bots.entry(victim).map(|entry| entry.npc_id) else {
+                        continue;
+                    };
+                    let sequence = u32::try_from(npc)
+                        .is_ok_and(crate::trial::is_combat_sequence_npc);
+                    let known = npc == 61000
                         || (room.map_scene_id() == 111
-                            && matches!(npc, Some(61010 | 61020 | 61021)))
-                        || (room.map_scene_id() == 112 && matches!(npc, Some(61040 | 61050)))
-                        || (room.map_scene_id() == 120 && npc == Some(61150))
-                    {
-                        if matches!(room.map_scene_id(), 112 | 120) && npc != Some(61000)
-                            && let Some(attacker) = room.members.values().find_map(|member| {
-                                let attacker = member.player.id.get() as u64;
-                                (member.entered && fatal_attackers.get(&victim)
-                                    .is_some_and(|owners| owners.contains(&attacker)))
-                                    .then_some(attacker)
-                            })
-                        {
-                            if room.map_scene_id() == 112 {
-                                if !room.wave_credits.contains(&(victim, attacker)) {
-                                    room.wave_credits.push((victim, attacker));
-                                }
-                            } else {
-                                room.stage_1110_kill = Some((victim, attacker));
-                            }
-                        }
-                        room.bots.mark_dead(victim);
+                            && matches!(npc, 61010 | 61020 | 61021))
+                        || (room.map_scene_id() == 112 && matches!(npc, 61040 | 61050))
+                        || (room.map_scene_id() == 120 && npc == 61150)
+                        || sequence;
+                    if !known {
+                        continue;
                     }
+                    if (matches!(room.map_scene_id(), 112 | 120) || sequence)
+                        && let Some(attacker) = room.members.values().find_map(|member| {
+                            let attacker = member.player.id.get() as u64;
+                            (member.entered
+                                && fatal_attackers
+                                    .get(&victim)
+                                    .is_some_and(|owners| owners.contains(&attacker)))
+                                .then_some(attacker)
+                        })
+                    {
+                        if room.map_scene_id() == 120 && npc == 61150 {
+                            room.stage_1110_kill = Some((victim, attacker));
+                        } else if !room.wave_credits.contains(&(victim, attacker)) {
+                            room.wave_credits.push((victim, attacker));
+                        }
+                    }
+                    room.bots.mark_dead(victim);
                 }
-            }
-            if let Some(body) = skill_plan_frame {
-                tick.frames.push(crate::arena_infinite::ArenaFrame { to: None, body });
             }
             let hit_target = target;
             if room.cancel_repair(hit_target) {
@@ -9652,20 +10064,15 @@ impl IdentityCore {
                 .and_then(Option::as_mut)
                 .and_then(|session| session.trial.as_mut())
             {
-                let melee_stage = trial.stage() == crate::trial::MELEE_STAGE_ID;
-                let wave_stage = trial.stage() == crate::trial::WAVE_STAGE_ID;
-                let frames = if wave_stage {
-                    trial.defeat_wave()
-                } else if melee_stage {
-                    trial.defeat_melee_stage()
-                } else if matches!(trial.stage(), crate::trial::SHIELD_STAGE_ID | crate::trial::JET_STAGE_ID) {
-                    trial.defeat_ring_course()
-                } else if trial.stage() == crate::trial::EMP_STAGE_ID {
-                    trial.defeat_emp_stage()
-                } else {
-                    trial.defeat_first_stage()
-                };
-                if (melee_stage || wave_stage || trial.stage() == crate::trial::EMP_STAGE_ID) && !frames.is_empty()
+                let detail_stage = matches!(
+                    trial.stage(),
+                    crate::trial::MELEE_STAGE_ID
+                        | crate::trial::WAVE_STAGE_ID
+                        | crate::trial::EMP_STAGE_ID
+                        | crate::trial::CAMOUFLAGE_STAGE_ID
+                ) || crate::trial::is_kill_stage(trial.stage());
+                let frames = trial.defeat_stage();
+                if detail_stage && !frames.is_empty()
                     && let Some(room) = self.rooms.get_mut(room_id)
                 {
                     room.wave_credits.clear();
@@ -9739,6 +10146,29 @@ impl IdentityCore {
                 tick.ended |= death.ended;
             }
         }
+        let mut ultimate_energy_credit = copy_credit.clone();
+        if !mode_active {
+            // 700/infinite, trials and arena-family rooms settle deaths in
+            // `room.hit_tick`, not in a ModeMatch state machine. Their fresh
+            // fatal outcomes are already authoritative here; attribute each
+            // one only when exactly one shot owner caused the core break.
+            let mut credited = BTreeSet::new();
+            for target in &deaths {
+                if !credited.insert(*target) {
+                    continue;
+                }
+                let Some(owners) = fatal_attackers.get(target) else {
+                    continue;
+                };
+                if owners.len() != 1 {
+                    continue;
+                }
+                let attacker = *owners.iter().next().expect("checked one owner");
+                if attacker != 0 && attacker != *target {
+                    ultimate_energy_credit.entry(attacker).or_default().1 += 1;
+                }
+            }
+        }
         if !copy_credit.is_empty() {
             let room = self.rooms.get_mut(room_id).ok_or(IdentityError::WrongPhase)?;
             let mut copies = std::mem::take(&mut room.copy_tanks);
@@ -9755,12 +10185,13 @@ impl IdentityCore {
             }
             room.copy_tanks = copies;
             let mut cluster_energy = std::mem::take(&mut room.cluster_showroom_energy);
-            for (attacker, (damage, _)) in copy_credit {
+            for (attacker, (damage, kills)) in copy_credit {
                 tick.frames.extend(cluster_energy.credit_settlement(
                     room,
                     &self.config.combat,
                     attacker,
                     damage,
+                    kills,
                     now,
                 ));
             }
@@ -9787,10 +10218,6 @@ impl IdentityCore {
             if activity_core_destroyed {
                 activity_deaths.insert(target);
             }
-            let kills = activity_deaths
-                .iter()
-                .filter(|target| **target != killer && **target > 0)
-                .count() as u32;
             for target in activity_deaths {
                 if target != killer && target > 0 {
                     let player = crate::players::PlayerId::from_i64(killer as i64);
@@ -9803,12 +10230,17 @@ impl IdentityCore {
                     }));
                 }
             }
-            // `info_ult_skill.energy_inc_per_dmg` / `_per_kill` are credited
-            // here because this is the single settlement point that sees both
-            // the dealt HP and the eliminations of one hit.
-            let credit =
-                self.credit_ultimate_shield_energy(room_id, killer, applied_damage, kills)?;
-            tick.frames.extend(credit);
+        }
+        // Apply per-outcome HP and accepted fatal attribution to the ultimate
+        // shield. Direct hits, queued grenade splash outcomes and the
+        // non-ModeMatch kill path therefore credit only their real attackers.
+        for (attacker, (damage, kills)) in ultimate_energy_credit {
+            tick.frames.extend(self.credit_ultimate_shield_energy(
+                room_id,
+                attacker,
+                damage as f32,
+                kills,
+            )?);
         }
         Ok(tick)
     }
@@ -9997,7 +10429,15 @@ impl IdentityCore {
 
     pub fn tick_arena_rooms(&mut self) -> Result<(), IdentityError> {
         let tick_time = Instant::now();
+        if self.next_pvp_refresh.is_none_or(|deadline| tick_time >= deadline) {
+            let rules = crate::server_rules::Rules::read(self.store.embedded_admin_connection())
+                .map_err(|error|IdentityError::Store(PlayerStoreError::Storage(error)))?;
+            self.rooms.set_damage_policy(rules.pvp, rules.creative_duel_only);
+            self.next_pvp_refresh = Some(tick_time + std::time::Duration::from_millis(500));
+        }
+        self.tick_room_rotary(tick_time)?;
         self.expire_disconnected_room_sessions_at(tick_time)?;
+        self.tick_stage_clocks(unix_millis()?)?;
         self.flush_pending_physics(tick_time)?;
         self.tick_room_tethers(tick_time)?;
         self.tick_room_charge_rays(tick_time)?;
@@ -10199,6 +10639,7 @@ impl IdentityCore {
         self.tick_infinite_bot_wait(tick_time)?;
         self.tick_room_balloon_bombs(tick_time)?;
         self.tick_bot_rooms()?;
+        self.tick_lobby_challenges(tick_time)?;
         self.tick_stage_1110()?;
         self.tick_projection_combat(tick_time)?;
         self.tick_observers()?;
@@ -10271,7 +10712,8 @@ impl IdentityCore {
         for (room_id, sender, movement) in movements {
             self.settle_passive_melee(room_id, sender, movement, now)?;
         }
-        self.tick_active_melee_trials(now)
+        self.tick_active_melee_trials(now)?;
+        self.tick_general_passive_melee(now)
     }
 
     fn apply_live_admin(&mut self, now_ms: u64) {
@@ -10562,10 +11004,14 @@ impl IdentityCore {
                 game.pk_1201_handoff = None;
             }
         }
+        if self.rooms.get(room_id).is_none() {
+            self.arena_chat.forget_room(room_id);
+        }
         self.mode_matches.remove(&room_id);
         self.combat_buffs.remove(&room_id);
-        self.shield_hit_last.retain(|key, _| key.0 != room_id);
-        self.auto_gun_last_hit.retain(|key, _| key.0 != room_id);
+        self.reported_last_hit.retain(|key, _| key.0 != room_id);
+        self.held_gatling_last_hit
+            .retain(|key, _| key.0 != room_id);
         self.auto_gun_notes.retain(|key| key.0 != room_id);
         self.skill_placements.remove(&room_id);
         self.teleport_flights.remove(&room_id);
@@ -11034,6 +11480,10 @@ impl IdentityCore {
                 .rooms
                 .get_mut(room_id)
                 .ok_or(IdentityError::WrongPhase)?;
+            let observers: Vec<_> = room.members.iter()
+                .filter(|(_, member)| member.entered && !member.dismantled)
+                .map(|(ticket, _)| *ticket)
+                .collect();
             for (ticket, member) in room.members.iter_mut() {
                 if !member.entered || member.dismantled {
                     continue;
@@ -11057,11 +11507,22 @@ impl IdentityCore {
                     if let Some(body) = state.recover_ammunition(now, *block) {
                         deliveries.push((*ticket, body));
                     }
-                    if let Some(body) = fuel_blocks
-                        .get(block)
-                        .and_then(|config| state.tick_fuel(config, now, *block))
+                    if let Some(config) = fuel_blocks.get(block)
+                        && let Some((body, exhausted)) = state.tick_fuel(config, now, *block)
                     {
                         deliveries.push((*ticket, body));
+                        if exhausted {
+                            state.stop(config, now);
+                            room.fireguns.stop(*ticket, *block);
+                            deliveries.push((*ticket, crate::arena::combat::block_message(352, *block)));
+                            if let Some(cd) = config.release_cooldown() {
+                                deliveries.push((*ticket, crate::arena_messages::skill_cd_start(*block, cd)));
+                            }
+                            let body = crate::arena::combat::block_message(367, *block);
+                            for other_ticket in observers.iter().filter(|other| *other != ticket) {
+                                deliveries.push((*other_ticket, body.clone()));
+                            }
+                        }
                     }
                 }
             }
@@ -11088,6 +11549,21 @@ impl IdentityCore {
                 &self.config.combat,
                 now,
             );
+            // Game303 updates shield visuals. The training HUD needs Game368
+            // for the owner's single shared energy meter, even between toggles.
+            if room.match_type() == 400 {
+                for (ticket, member) in &mut room.members {
+                    if !member.entered || member.dismantled {
+                        continue;
+                    }
+                    if let Some(state) = member.skills.values_mut().find(|s| s.is_ultimate_shield())
+                        && let Some(amount) = state.changed_shield_energy()
+                    {
+                        let owner = member.player.id.get() as u64;
+                        deliveries.push((*ticket, vec![identity_cluster_tracker::showroom_energy_frame(owner, amount)]));
+                    }
+                }
+            }
             if frames.is_empty() {
                 continue;
             }
@@ -11614,14 +12090,11 @@ impl IdentityCore {
             let desired = count.min(5usize.saturating_sub(room.members.len()));
             let mut occupied: Vec<_> = room
                 .members
-                .values()
-                .filter(|member| (member.ready || member.entered) && !member.dismantled)
-                .map(|member| crate::arena_geometry::MovingTankBody {
+                .iter()
+                .filter(|(_, member)| (member.ready || member.entered) && !member.dismantled)
+                .map(|(ticket, member)| crate::arena_geometry::MovingTankBody {
                     position: member.snapshot.pos,
-                    bounds: crate::arena_geometry::blueprint_collision_bounds(
-                        &member.plan,
-                        member.snapshot.rotation,
-                    ),
+                    bounds: room.member_collision_bounds(ticket).expect("listed room member"),
                 })
                 .collect();
             let mut spawn_slots = Vec::with_capacity(desired);
@@ -11705,6 +12178,9 @@ impl IdentityCore {
         local: Option<crate::arena::MemberId>,
         now: Instant,
     ) -> Result<Vec<Vec<u8>>, IdentityError> {
+        if let Some(frames) = self.reconcile_lobby_challenge_bots(room_id, local)? {
+            return Ok(frames);
+        }
         if self.rooms.get(room_id).is_some_and(|room| {
             room.match_type() == 402
                 && (room.cluster_showroom_target.is_some()
@@ -11717,10 +12193,12 @@ impl IdentityCore {
             self.rooms
                 .get(room_id)
                 .map(|room| {
-                    let target_mode = matches!(room.match_type(), 300 | 301 | 400);
+                    let shop_target = self.native_physics_qa.is_some_and(|qa| qa.shop_target(room));
+                    let target_mode = shop_target || matches!(room.match_type(), 300 | 301 | 400);
                     let count = match room.match_type() {
                         0 => 0,
                         300 | 301 | 400 => 4,
+                        402 if shop_target => 1,
                         401 | 402 => 0,
                         // User-requested private-server policy: six seats, three
                         // per side. `capture_bot_slots` then removes the seats a
@@ -11745,12 +12223,16 @@ impl IdentityCore {
             .rooms
             .get(room_id)
             .is_some_and(|room| matches!(room.match_type(), 600 | 602 | 603 | 604));
-        let wonder_slots = if capture_slots {
+        let mut wonder_slots = if capture_slots {
             self.capture_bot_slots(room_id)?
         } else if wonder_targets {
             Self::wonder_target_slots()?
         } else {
             Vec::new()
+        };
+        let armed_fixture = match (self.native_physics_qa, self.rooms.get(room_id)) {
+            (Some(qa), Some(room)) => qa.place_fixture(room, &mut wonder_slots)?,
+            _ => false,
         };
         let template = wonder_slots
             .first()
@@ -11780,7 +12262,7 @@ impl IdentityCore {
             {
                 return Ok(Vec::new());
             }
-            let policy = Self::bot_spawn_policy(
+            let mut policy = Self::bot_spawn_policy(
                 room,
                 &template,
                 catalog,
@@ -11797,9 +12279,14 @@ impl IdentityCore {
                 collision_id,
                 self.bot_preferred_distance,
                 self.bot_distance_tolerance,
-                wonder_targets,
+                wonder_targets && !armed_fixture,
                 wonder_slots,
             )?;
+            if armed_fixture {
+                policy.motion.speed = 0.0;
+                policy.motion.turn_rate = 0.0;
+            }
+            room.bots.creative_targets = matches!(room.match_type(), 300 | 301);
             let report = if let Some((humans, _)) = infinite_target {
                 room.bots.reconcile_infinite_with_changes(
                     humans, room.capacity, &template, catalog, &policy,
@@ -11907,7 +12394,11 @@ impl IdentityCore {
             added.extend(initial_added);
         }
         for ticket in recipients {
-            let frames = if local.is_some() || infinite_target.is_some() { &added } else { &full };
+            let frames = if local.is_some() || infinite_target.is_some() || wonder_targets {
+                &added
+            } else {
+                &full
+            };
             if !frames.is_empty() {
                 self.deliver(ticket, frames.clone())?;
             }
@@ -11946,6 +12437,16 @@ impl IdentityCore {
             }
             let mut teams = BTreeMap::new();
             let mut alive = BTreeMap::new();
+            let trial_combat_room = self
+                .game_sessions
+                .values()
+                .filter_map(Option::as_ref)
+                .any(|game| {
+                    game.arena == Some(room_id)
+                        && game.trial.as_ref().is_some_and(|trial| {
+                            trial.started() && trial.uses_combat_room()
+                        })
+                });
             if let (Some(mode), Some(room)) =
                 (self.mode_matches.get(&room_id), self.rooms.get(room_id))
             {
@@ -11968,14 +12469,24 @@ impl IdentityCore {
                 .mode_matches
                 .get(&room_id)
                 .and_then(modes::ModeMatch::capture_objective);
-            let (saved, physics, observer_frames, recipients, completed, pickups) = {
+            let (
+                saved,
+                physics,
+                observer_frames,
+                recipients,
+                completed,
+                firegun_pulses,
+                pickups,
+            ) = {
                 let room = self
                     .rooms
                     .get_mut(room_id)
                     .ok_or(IdentityError::WrongPhase)?;
                 // Scene 112 is a solo trial without a mode team registry.
                 // Keep the towers allied for both target selection and hit checks.
-                if room.match_type() == 800 && room.map_scene_id() == 112 {
+                if room.match_type() == 800
+                    && (room.map_scene_id() == 112 || trial_combat_room)
+                {
                     teams.extend(room.bots.guids().into_iter().map(|guid| (guid, 2)));
                     teams.extend(room.members.values().map(|member| (member.player.id.get() as u64, 1)));
                 }
@@ -11994,8 +12505,8 @@ impl IdentityCore {
                 let target_now = Instant::now();
                 let enemies: Vec<_> = room
                     .members
-                    .values()
-                    .filter(|member| {
+                    .iter()
+                    .filter(|(_, member)| {
                         member.entered
                             && !member.dismantled
                             && member.participation == crate::arena::Participation::Combat
@@ -12005,7 +12516,7 @@ impl IdentityCore {
                                 target_now,
                             )
                     })
-                    .map(|member| {
+                    .map(|(ticket, member)| {
                         let guid = member.player.id.get() as u64;
                         crate::arena_bots::BotEnemy {
                             guid,
@@ -12015,10 +12526,7 @@ impl IdentityCore {
                                 member.snapshot.pos[2],
                             ),
                             hit_radius: 8.0,
-                            collision: crate::arena_geometry::blueprint_collision_bounds(
-                                &member.plan,
-                                member.snapshot.rotation,
-                            ),
+                            collision: room.member_collision_bounds(ticket).expect("listed room member"),
                             alive: room.combat_alive.get(&guid).copied().unwrap_or(true)
                                 && room
                                     .infinite
@@ -12059,6 +12567,7 @@ impl IdentityCore {
                 );
                 completed.extend(crate::arena::volley::advance_munitions_with_controlled_vehicles(
                     room, geometry, controlled,
+                    self.skill_placements.get_mut(&room_id).map(|items| (&self.config.combat, items)),
                 ));
                 room.bots.set_match_targets(
                     objective
@@ -12090,6 +12599,9 @@ impl IdentityCore {
                 }
                 let emp_silence = &room.emp_silence;
                 let repair_blocks = &room.repair_blocks;
+                // Private rule for the phantom trial: keep the contact damage
+                // when the two cars separate instead of rebuilding the target.
+                let retain_trial_damage = room.match_type() == 800 && room.map_scene_id() == 122;
                 let tick = room.bots.tick_with_teams_and_effects(
                     &enemies,
                     geometry,
@@ -12097,9 +12609,10 @@ impl IdentityCore {
                     &mut room.next_force_id,
                     &room.combat_teams,
                     |tank, block| emp_silence.is_silenced(tank, block, weapon_now),
-                    |tank| repair_blocks.is_blocked(tank, now),
+                    |tank| retain_trial_damage || repair_blocks.is_blocked(tank, now),
                 );
                 let mut saved = tick.saved;
+                let mut firegun_pulses = Vec::new();
                 // Terminal mine/drone explosions are native Game349/2176
                 // frames built by the munitions encoders.
                 saved.append(&mut room.munitions.frames);
@@ -12122,9 +12635,61 @@ impl IdentityCore {
                     ) else {
                         continue;
                     };
+                    if crate::arena::combat::firegun::manages(block.block_type, weapon.weapon_type_id)
+                    {
+                        let owner = shot.intent.tank_guid;
+                        let block_id = block.id;
+                        let aim = [
+                            shot.intent.aim_point.x,
+                            shot.intent.aim_point.y,
+                            shot.intent.aim_point.z,
+                        ];
+                        let pulse = crate::arena::combat::firegun_hit::execute_bot(
+                            room,
+                            catalog,
+                            geometry,
+                            self.skill_placements.get(&room_id),
+                            owner,
+                            block_id,
+                            aim,
+                            weapon_now,
+                        );
+                        if let Some(actor) = room.bots.actor_mut(owner) {
+                            actor.resolve_shot(
+                                shot.intent.shot_id,
+                                !pulse.hits.is_empty() || !pulse.buildings.is_empty(),
+                            );
+                        }
+                        if let Some(issue) = pulse.issue
+                            && issue
+                                != crate::arena::combat::firegun_hit::FiregunIssue::InvalidEmitter
+                        {
+                            eprintln!(
+                                "robot firegun pulse unavailable in room {room_id} for bot {owner} block {block_id}: {issue:?}"
+                            );
+                        }
+                        if pulse.issue.is_none() {
+                            firegun_pulses.push(pulse);
+                        }
+                        continue;
+                    }
+                    if crate::arena::volley::mortar::venture_tower(block.block_type) {
+                        if let Some(volley) = crate::arena::volley::mortar::prepare_tower(
+                            catalog, &weapon, block, actor.blueprint(), actor.snapshot(), shot.intent,
+                        ) {
+                            saved.extend(crate::arena::volley::mortar::fire(&mut room.munitions, volley));
+                        }
+                        continue;
+                    }
                     if crate::arena_bot_skill_emitters::classify(block.block_type, &weapon).is_some() {
                         if let Some(frames) = identity_bot_skill_emitters::launch(
-                            room, catalog, &weapon, shot.intent, geometry, weapon_now,
+                            room,
+                            catalog,
+                            &weapon,
+                            shot.intent,
+                            geometry,
+                            self.skill_placements.get(&room_id),
+                            weapon_now,
                         ) {
                             saved.extend(frames);
                         }
@@ -12180,8 +12745,15 @@ impl IdentityCore {
                         ];
                         let length = delta.iter().map(|x| x * x).sum::<f32>().sqrt();
                         let weapon_type = weapon.weapon_type_id;
-                        let speed = weapon.config.muzzle_velocity.unwrap_or(150.0);
-                        let range = weapon.config.max_distance.unwrap_or(500.0);
+                        let emitter = catalog.attack_emitter(&weapon.config);
+                        let speed = emitter
+                            .and_then(|emitter| emitter.force)
+                            .or(weapon.config.muzzle_velocity)
+                            .map_or(1_500.0, |speed| speed * 10.0);
+                        let range = emitter
+                            .and_then(|emitter| emitter.max_range)
+                            .or(weapon.config.max_distance)
+                            .map_or(5_000.0, |range| range * 10.0);
                         let action = weapon.config.emitter_action_id();
                         if length > 0.0 && speed > 0.0 && range > 0.0 && action.is_some() {
                             let velocity = delta.map(|x| x * (speed / length));
@@ -12198,9 +12770,9 @@ impl IdentityCore {
                                 snapshot.frame_cnt,
                                 skin_type,
                             );
-                            if let Ok((_, Some((create, initial_pose)))) = launch {
+                            if let Ok((_, Some(frames))) = launch {
                                 // Game1020 would create a second, locally simulated shell.
-                                saved.extend([create, initial_pose]);
+                                saved.extend(frames);
                                 continue;
                             }
                             saved.push(
@@ -12332,14 +12904,22 @@ impl IdentityCore {
                     std::mem::take(&mut room.munitions.observer_frames),
                     recipients,
                     completed,
+                    firegun_pulses,
                     tick.pickup_requests,
                 )
             };
+            let firegun_at = unix_millis()? as f64 / 1000.0;
+            for pulse in firegun_pulses {
+                self.settle_firegun_pulse(room_id, pulse, firegun_at)?;
+            }
             for request in pickups {
                 self.handle_bot_pickup(room_id, request, now)?;
             }
             for (ticket, recipient) in recipients {
                 let mut frames = saved.clone();
+                if let Some(room) = self.rooms.get(room_id) {
+                    crate::arena::volley::sync_emitter_relations(room, recipient, &mut frames);
+                }
                 frames.extend(physics.iter().cloned());
                 frames.extend(
                     observer_frames
@@ -12354,8 +12934,48 @@ impl IdentityCore {
             for (shell, target) in completed {
                 self.settle_bot_shell(room_id, shell, target)?;
             }
+            self.revive_due_practice_targets_at(room_id, Instant::now())?;
         }
         Ok(())
+    }
+
+    /// Rebuild stationary practice targets whose automatic revive timer has
+    /// elapsed. `apply_arena_tick` restores the plan, full-HP blocks and pose
+    /// and publishes the native Game1024 `c_tank_revive` frame.
+    fn revive_due_practice_targets_at(
+        &mut self,
+        room_id: crate::arena::RoomId,
+        now: Instant,
+    ) -> Result<Vec<ClearFrame>, IdentityError> {
+        let Some(room) = self.rooms.get_mut(room_id) else {
+            return Ok(Vec::new());
+        };
+        let mut tick = crate::arena_infinite::ArenaTick::default();
+        let replacements = room.bots.replace_due_targets(now, &self.config.combat)
+            .map_err(|error| {
+                eprintln!("creative target replacement failed room={room_id}: {error:?}");
+                IdentityError::Protocol
+            })?;
+        for (old, bodies) in replacements {
+            room.invalidate_life(old);
+            tick.frames.extend(bodies.into_iter().map(|body| {
+                crate::arena_infinite::ArenaFrame { to: None, body }
+            }));
+        }
+        let revived = room.bots.take_due_target_revivals(now);
+        if revived.is_empty() && tick.frames.is_empty() {
+            return Ok(Vec::new());
+        }
+        for guid in revived {
+            tick.frames
+                .push(crate::arena_infinite::ArenaFrame {
+                    to: None,
+                    body: crate::arena_infinite::encode_tank_revive(guid),
+                });
+            tick.revivals
+                .push(crate::arena_infinite::Revival { guid, spawn: None });
+        }
+        self.apply_arena_tick(room_id, None, tick)
     }
 
     /// Settle one claimed bot shell: filter dead targets, apply the weapon
@@ -12764,6 +13384,7 @@ impl IdentityCore {
     ) -> Result<Vec<ClearFrame>, IdentityError> {
         let ended = tick.ended;
         let revive_now = unix_millis()? as f64 / 1000.0;
+        self.record_arena_rounds(room_id, &tick.frames, revive_now)?;
         let mut restored = Vec::new();
         let mut owner_states = Vec::new();
         let mut poses = Vec::new();
@@ -12841,7 +13462,9 @@ impl IdentityCore {
                     member.barrels.clear();
                     member.shields.clear();
                     if let Some((pos, rotation)) = capture_spawn {
-                        member.snapshot.pos = pos;
+                        member.snapshot.pos = identity_repair::skywalker_spawn(
+                            pos, &member.plan, &self.config.combat, room.geometry.as_deref(),
+                        );
                         member.snapshot.rotation = rotation;
                         member.snapshot.grounded = 0;
                         member.snapshot.in_contact = 0;
@@ -12912,6 +13535,15 @@ impl IdentityCore {
                             crate::arena::combat::hp_status(block.hp, block.max_hp),
                         ),
                     });
+                }
+                if let Some(ticket) = ticket {
+                    restored.extend(room.members[&ticket].combat_snapshot(false).into_iter().map(|body| {
+                        crate::arena_infinite::ArenaFrame { to: None, body }
+                    }));
+                } else {
+                    restored.extend(room.bots.stage_shield_frames(guid).into_iter().map(|body| {
+                        crate::arena_infinite::ArenaFrame { to: None, body }
+                    }));
                 }
                 poses.push(crate::arena_infinite::ArenaFrame {
                     to: None,
@@ -13097,6 +13729,11 @@ impl IdentityCore {
             .rooms
             .get_mut(room_id)
             .ok_or(IdentityError::WrongPhase)?;
+        // The paired-leg lift still produces pitch drift on a chassis swap.
+        // Keep this experiment on the selected loopback diagnostic account.
+        let support_rise = self.native_physics_qa
+            .filter(|qa| room.members.get(&ticket).is_some_and(|m| m.player.id == qa.player))
+            .and_then(|_| room.refit_support_rise(ticket, &plan));
         let mut plan = plan;
         if room.match_type() == 400 && room.map_scene_id() == 203 {
             let layout = crate::trial_messages::StaticBlueprintData::from_blueprint(&plan);
@@ -13133,10 +13770,19 @@ impl IdentityCore {
         room.forces
             .retain(|_, force| force.owner != ticket || live.contains(&force.block_guid));
         let mass = crate::arena_messages::plan_mass(&self.config.combat, &member.plan);
-        let mut frames = vec![
+        let mut frames = Vec::new();
+        if let Some(rise) = support_rise {
+            let pose = &mut member.snapshot;
+            pose.pos[1] += rise;
+            pose.grounded = 0;
+            pose.in_contact = 0;
+            frames.push(crate::arena_messages::physics_full(guid, pose));
+            frames.push(crate::arena_messages::update_pos(guid, pose.pos, pose.rotation));
+        }
+        frames.push(
             crate::arena_messages::update_tank(member, mass, source, &self.config.combat)
                 .map_err(|_| IdentityError::Protocol)?,
-        ];
+        );
         for (key, block) in &member.health {
             frames.push(crate::arena_messages::combat_hp(guid, *key, block.hp));
             frames.push(crate::arena_messages::combat_hp_status(
@@ -13145,8 +13791,6 @@ impl IdentityCore {
                 crate::arena::combat::hp_status(block.hp, block.max_hp),
             ));
         }
-        // Posture correction only: republish the pose the client already owns
-        // so observers converge without a teleport to the spawn point.
         frames.push(crate::arena_messages::physics(guid, &member.snapshot));
         let recipients = room
             .members
@@ -13202,7 +13846,9 @@ impl IdentityCore {
         let frame_cnt = member.snapshot.frame_cnt;
         let mut snapshot = spawn;
         snapshot.frame_cnt = frame_cnt;
-        snapshot.pos = position;
+        snapshot.pos = identity_repair::skywalker_spawn(
+            position, &member.plan, &self.config.combat, room.geometry.as_deref(),
+        );
         snapshot.rotation = rotation;
         snapshot.velocity = [0.0; 3];
         snapshot.angular_velocity = [0.0; 3];
@@ -13295,6 +13941,13 @@ impl IdentityCore {
         }
         let room_id = game.arena.ok_or(IdentityError::WrongPhase)?;
         if self
+            .mode_matches
+            .get(&room_id)
+            .is_some_and(|mode| !mode.weapons_allowed())
+        {
+            return Ok(Vec::new());
+        }
+        if self
             .rooms
             .get(room_id)
             .and_then(|room| room.members.get(&game.ticket))
@@ -13319,13 +13972,16 @@ impl IdentityCore {
             .is_some_and(modes::ModeMatch::is_ended);
         let mut output = Vec::new();
         let mut placed_frames = Vec::new();
-        let mut forwarded = Vec::new();
+        let mut forwarded: Vec<Vec<u8>> = Vec::new();
         for action in actions {
             let hit = {
                 let room = self
                     .rooms
                     .get_mut(room_id)
                     .ok_or(IdentityError::WrongPhase)?;
+                if let Some(qa) = self.native_physics_qa {
+                    qa.training_action(room, &action);
+                }
                 if !room
                     .members
                     .get(&game.ticket)
@@ -13463,10 +14119,9 @@ impl IdentityCore {
                     && let Ok(name) = std::str::from_utf8(&action.action_type)
                     && Self::relays_combat_action(&self.config.combat.actions, name)
                 {
-                    // These two auto guns use different player and robot rays.
+                    // A stage variant may share the player's rifle skill.
                     // Only the equipped player's start action may be relayed.
-                    if matches!(block.block_type, 4021 | 4022)
-                        && is_auto_gun_skill(&weapon.config)
+                    if weapon.config.skill_type.as_deref() == Some("skill_auto_gun")
                         && name.starts_with("raycast_emit_")
                         && !weapon.config.start_action.as_array().is_some_and(|actions| {
                             actions.iter().any(|action| action.as_str() == Some(name))
@@ -13483,6 +14138,28 @@ impl IdentityCore {
                     {
                         continue;
                     }
+                    let paired_recoil_frames = if self
+                        .config
+                        .combat
+                        .paired_recoil_action(name)
+                        .is_some()
+                        && let Some(member) = room.members.get(&game.ticket)
+                        && let Some(barrel) = member.barrels.get(&block.id)
+                    {
+                        self.config.combat.player_recoil_records_for_action(
+                            &weapon,
+                            action.attacker,
+                            block,
+                            &member.plan,
+                            member.snapshot,
+                            barrel,
+                            action.session,
+                            None,
+                            Some(name),
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     if name == "emit_3704020"
                         && identity_airdefence::manages(block.block_type, weapon.weapon_type_id)
                     {
@@ -13502,7 +14179,13 @@ impl IdentityCore {
                         // admitted. This is not a claim of a landed hit.
                         room.pk_1201_combat_started = true;
                     }
-                    forwarded.push(action.clone());
+                    let ray = crate::arena_messages::combat_action(&action)
+                        .map_err(|_| IdentityError::Protocol)?;
+                    forwarded.push(ray);
+                    for body in paired_recoil_frames {
+                        output.push(encoded_response(body.clone()));
+                        forwarded.push(body);
+                    }
                     continue;
                 }
                 if action.attacker == action.target || action.target == 0 {
@@ -13543,13 +14226,22 @@ impl IdentityCore {
                 let Ok(action_name) = std::str::from_utf8(&action.action_type) else {
                     continue;
                 };
-                if !self
-                    .config
-                    .combat
-                    .weapon_owns_damage_action(&weapon.config, action_name)
-                {
-                    continue;
-                }
+                let receipt = Instant::now();
+                let history = human.and_then(|m| m.skills.get(&action.block_guid))
+                    .map(|state| &state.held_pulses);
+                let emitted = if let Some(history) = history.filter(|h| h.issued()) {
+                    let Some(pulse) = history.pending(action.session, receipt)
+                        .filter(|p| p.accepts(weapon.weapon_type_id, action_name))
+                    else {
+                        continue;
+                    };
+                    Some(pulse)
+                } else {
+                    if !self.config.combat.weapon_owns_damage_action(&weapon.config, action_name) {
+                        continue;
+                    }
+                    None
+                };
                 if room.has_spec_perm(
                     action.attacker,
                     crate::combat_status::COMBAT_SPEC_INVISIBLE,
@@ -13597,34 +14289,76 @@ impl IdentityCore {
                 else {
                     continue;
                 };
+                let held_gatling_key = (matches!(control, EquipmentControl::Player)
+                    && weapon.config.weapon_component.as_deref() == Some("weapon_gatlin"))
+                .then_some((room_id, action.attacker, action.block_guid));
+                let pulse_interval = if emitted.is_some() && held_gatling_key.is_some() {
+                    Some(identity_gatling::SHOT_INTERVAL)
+                } else {
+                    human.and_then(|_| weapon.config.hand_gun_interval())
+                };
+                let pulse_key = (room_id, action.attacker, action.block_guid);
+                // The sender can bundle multiple issued pulses in one report.
+                // A competing 3020/3023 hit still occupies the gun's window,
+                // including when this report hits a deployed object.
+                if let Some(interval) = pulse_interval
+                    && let Some(last) = self.reported_last_hit.get(&pulse_key)
+                    && receipt.duration_since(*last).as_secs_f32() < interval
+                    && !(emitted.is_some() && history.is_some_and(|h| h.was_pulse_receipt(*last)))
+                {
+                    continue;
+                }
                 // Ice-wall segments and deployed turrets are server-owned
                 // entities with their own GUID, so the native damage action
                 // can target them directly. Settle and retire them here before
                 // the player/robot lookup would drop the report.
                 if target_ticket.is_none() && room.bots.actor(action.target).is_none() {
-                    let is_placed = self
+                    let placed_target = self
                         .skill_placements
                         .get(&room_id)
-                        .is_some_and(|placed| placed.get(action.target).is_some());
-                    if is_placed {
+                        .and_then(|placed| placed.get(action.target));
+                    if let Some(item) = placed_target {
+                        if !item.accepts_report(room, action.attacker) {
+                            continue;
+                        }
+                        if emitted.is_none() && let Some(key) = held_gatling_key
+                            && self
+                                .held_gatling_last_hit
+                                .get(&key)
+                                .is_some_and(|last| {
+                                    Instant::now().duration_since(*last).as_secs_f32()
+                                        < identity_gatling::SHOT_INTERVAL
+                                })
+                        {
+                            continue;
+                        }
                         if let Some(placed_hit) = building_damage.and_then(|building_damage| {
                             self.skill_placements
                                 .get_mut(&room_id)
                                 .and_then(|placed| placed.hit(action.target, building_damage))
                         }) {
+                            if let Some(key) = held_gatling_key {
+                                self.held_gatling_last_hit.insert(key, Instant::now());
+                            }
+                            if pulse_interval.is_some() {
+                                self.reported_last_hit.insert(pulse_key, receipt);
+                            }
+                            if let Some(pulse) = emitted
+                                && let Some(state) = room.members.get_mut(&game.ticket)
+                                    .and_then(|member| member.skills.get_mut(&action.block_guid))
+                            {
+                                state.held_pulses.settle(pulse.session, receipt);
+                            }
                             if let Some(serial) = bot_serial {
                                 room.volleys.consume(serial, action.block_guid);
                             }
-                            if placed_hit.after_hp <= 0.0 {
-                                placed_frames.push(placed_hit.item.destroy_frame());
-                            } else if let Some(frame) = placed_state_frame(&placed_hit) {
-                                placed_frames.push(frame);
-                            }
+                            placed_frames.extend(placed_report_frames(&placed_hit));
                         }
                         continue;
                     }
                 }
                 if matches!(control, EquipmentControl::Player)
+                    && emitted.is_none()
                     && crate::arena::combat::room_settles_player_projectile_damage(block.block_type)
                 {
                     continue;
@@ -13645,6 +14379,16 @@ impl IdentityCore {
                 // pools are especially sensitive here: without this gate a
                 // forged report could drain a 7020 barrier from any distance
                 // or through scene geometry.
+                let player_auto = matches!(control, EquipmentControl::Player)
+                    && weapon.config.skill_type.as_deref() == Some("skill_auto_gun");
+                if player_auto && (
+                    room.has_spec_perm(action.attacker, crate::combat_status::COMBAT_SPEC_CANT_AUTO_SHOOT)
+                    || room.has_spec_perm(action.attacker, crate::combat_status::COMBAT_SPEC_LOCK_BAN)
+                    || room.has_spec_perm(action.target, crate::combat_status::COMBAT_SPEC_LOCK_FREE)
+                    || room.has_spec_perm(action.target, crate::combat_status::COMBAT_SPEC_INVISIBLE)
+                ) {
+                    continue;
+                }
                 let reported_block_type = target_ticket
                     .and_then(|ticket| {
                         room.members
@@ -13658,7 +14402,35 @@ impl IdentityCore {
                             .and_then(|health| health.get(&block_hash))
                             .map(|block| block.block_type)
                     });
-                if reported_block_type
+                let mut distant_laser_core = false;
+                if player_auto && matches!(block.block_type, 1004020 | 1004021 | 1204021) {
+                    let Ok(grid) = <[i16; 3]>::try_from(block.position.as_slice()) else {
+                        continue;
+                    };
+                    let Some(origin) = room.target_block_center(
+                        action.attacker, crate::arena::combat::grid_position_key(grid),
+                    ) else {
+                        continue;
+                    };
+                    let Some(center) = room.target_block_center(action.target, block_hash) else {
+                        continue;
+                    };
+                    let Some(range) = skill_scene_range(weapon.config.max_distance) else {
+                        continue;
+                    };
+                    if crate::arena::combat::hitscan::auto_gun_path(room, origin, center, range).is_err()
+                        || crate::arena::combat::hitscan::first_block_along(
+                            room, action.attacker, origin, center, range,
+                        ).is_none_or(|hit| hit.target != action.target || hit.block_hash != block_hash)
+                    {
+                        continue;
+                    }
+                } else if let Some(pulse) = emitted {
+                    let Some(distance) = pulse.hit_distance(room, action.attacker, action.target, block_hash) else {
+                        continue;
+                    };
+                    distant_laser_core = pulse.distant_core(distance, reported_block_type);
+                } else if reported_block_type
                     .is_some_and(crate::arena::combat::is_shield_block)
                 {
                     let Some(target_center) = room.target_block_center(action.target, block_hash)
@@ -13689,10 +14461,7 @@ impl IdentityCore {
                                 .map(|actor| actor.snapshot().pos)
                         })
                         .unwrap_or(attacker_pos);
-                    let range = weapon
-                        .config
-                        .max_distance
-                        .filter(|value| value.is_finite() && *value > 0.0);
+                    let range = skill_scene_range(weapon.config.max_distance);
                     if !shield_hit_preflight(
                         room,
                         origin,
@@ -13721,11 +14490,19 @@ impl IdentityCore {
                     // is already bound to a server-issued volley serial by its
                     // own AI, so a witness report is not re-judged as a client
                     // ray from the robot's hull centre.
+                    let fallback = if player_auto {
+                        <[i16; 3]>::try_from(block.position.as_slice()).ok()
+                            .and_then(|grid| room.target_block_center(action.attacker,
+                                crate::arena::combat::grid_position_key(grid)))
+                            .unwrap_or(attacker_pos)
+                    } else {
+                        attacker_pos
+                    };
                     let origin = crate::arena::combat::reported_hit_origin(
                         room,
                         action.attacker,
                         action.block_guid,
-                        attacker_pos,
+                        fallback,
                     );
                     if !crate::arena::combat::reported_damage_hit_allowed(
                         room,
@@ -13753,19 +14530,20 @@ impl IdentityCore {
                     .flatten()
                     .map(|interval| {
                         (
-                            (room_id, action.attacker, block.block_type),
+                            (room_id, action.attacker, block.id),
                             interval,
                         )
                     });
+                let held_gatling_window = held_gatling_key.map(|key| {
+                    (key, identity_gatling::SHOT_INTERVAL)
+                });
                 // Game1033 and Game3049 can both report client-performed
                 // auto-gun hits. Share the existing private compatibility
-                // window for these two physical variants.
-                let auto_window = (matches!(control, EquipmentControl::Player)
-                    && matches!(block.block_type, 4021 | 4022)
-                    && is_auto_gun_skill(&weapon.config))
+                // window for the same physical rifle across both messages.
+                let auto_window = player_auto
                     .then(|| {
                         (
-                            (room_id, action.attacker, block.block_type),
+                            (room_id, action.attacker, block.id),
                             auto_gun_interval(
                                 &weapon.config,
                                 &self.config.combat,
@@ -13774,25 +14552,32 @@ impl IdentityCore {
                         )
                     });
                 let now = Instant::now();
-                if let Some((window_key, interval)) = auto_window
+                if emitted.is_none() && let Some((window_key, interval)) = &held_gatling_window
                     && self
-                        .auto_gun_last_hit
+                        .held_gatling_last_hit
+                        .get(window_key)
+                        .is_some_and(|last| {
+                            now.duration_since(*last).as_secs_f32() < *interval
+                        })
+                {
+                    continue;
+                }
+                let shot_window = pulse_interval.map(|interval| (pulse_key, interval))
+                    .or(auto_window).or(shield_window);
+                if pulse_interval.is_none()
+                    && let Some((window_key, interval)) = shot_window
+                    && self
+                        .reported_last_hit
                         .get(&window_key)
                         .is_some_and(|last| now.duration_since(*last).as_secs_f32() < interval)
                 {
                     continue;
                 }
-                if let Some((window_key, interval)) = shield_window
-                    && self
-                        .shield_hit_last
-                        .get(&window_key)
-                        .is_some_and(|last| {
-                            now.duration_since(*last).as_secs_f32() < interval
-                        })
-                {
-                    continue;
-                }
                 let outcome = match target_ticket {
+                    ticket if distant_laser_core => room.settle_distant_laser_core(
+                        ticket, action.target, block_hash, action.attacker, attacker_pos,
+                        !rules_running, &self.config.combat,
+                    ),
                     Some(ticket) => room.resolve_member_hit(
                         ticket,
                         block_hash,
@@ -13822,11 +14607,17 @@ impl IdentityCore {
                 if let Some(serial) = bot_serial {
                     room.volleys.consume(serial, action.block_guid);
                 }
-                if let Some((window_key, _)) = shield_window {
-                    self.shield_hit_last.insert(window_key, now);
+                if let Some((window_key, _)) = shot_window {
+                    self.reported_last_hit.insert(window_key, now);
                 }
-                if let Some((window_key, _)) = auto_window {
-                    self.auto_gun_last_hit.insert(window_key, now);
+                if let Some(pulse) = emitted
+                    && let Some(state) = room.members.get_mut(&game.ticket)
+                        .and_then(|member| member.skills.get_mut(&action.block_guid))
+                {
+                    state.held_pulses.settle(pulse.session, now);
+                }
+                if let Some((window_key, _)) = held_gatling_window {
+                    self.held_gatling_last_hit.insert(window_key, now);
                 }
                 (
                     outcome,
@@ -13878,844 +14669,11 @@ impl IdentityCore {
                         .collect()
                 })
                 .unwrap_or_default();
-            let bodies = forwarded
-                .iter()
-                .map(crate::arena_messages::combat_action)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| IdentityError::Protocol)?;
             for ticket in recipients {
-                self.deliver(ticket, bodies.clone())?;
+                self.deliver(ticket, forwarded.clone())?;
             }
         }
         Ok(output)
-    }
-
-    /// Game3020 `s_bullet_hit_target`: the firing client reports the block its
-    /// projectile hit (`weapon_block_type`, `tank_guid`, `block_hash`,
-    /// `bullet_guid`). The original server owns absolute HP, so this settles the
-    /// projectile path with the same bodies as the native raycast path: Game301
-    /// for every observer (the shooter included), Game1021 plus Game1022 carry
-    /// the tank's new mass when the block breaks, and Game1030 goes to the
-    /// victim alone.
-    fn game_bullet_hit(
-        &mut self,
-        game: &GameSession,
-        payload: &[u8],
-    ) -> Result<Vec<ClearFrame>, IdentityError> {
-        use crate::arena::combat::EquipmentControl;
-        let hit = crate::arena::combat::decode_bullet_hit(payload)
-            .map_err(|_| IdentityError::Protocol)?;
-        let room_id = game.arena.ok_or(IdentityError::WrongPhase)?;
-        let attacker = game.player.get() as u64;
-        if hit.tank_guid == 0 || hit.tank_guid == attacker || hit.bullet_guid == 0
-            || crate::arena::combat::missile_action::is_player_guided(hit.weapon_block_type)
-            || hit.weapon_block_type == crate::arena::combat::charge_ray_runtime::WEAPON_TYPE
-            || hit.weapon_block_type == identity_piercing_ray_3104010::WEAPON_TYPE
-            || identity_stage_gatling::owns(game, hit.weapon_block_type)
-        {
-            return Ok(Vec::new());
-        }
-        if crate::arena::combat::room_settles_player_projectile_damage(hit.weapon_block_type) {
-            return Ok(Vec::new());
-        }
-        // The 10 s capture preparation is a no-damage window; dropping the
-        // report before settlement also keeps every block at full HP.
-        if self
-            .mode_matches
-            .get(&room_id)
-            .is_some_and(modes::ModeMatch::is_preparing_capture)
-        {
-            return Ok(Vec::new());
-        }
-        let mode_active = self.mode_matches.contains_key(&room_id);
-        let mode_ended = self
-            .mode_matches
-            .get(&room_id)
-            .is_some_and(modes::ModeMatch::is_ended);
-        let mut placed_frames = None;
-        let mut placed_target: Option<(u64, u16)> = None;
-        let mut hand_gun_rejection: Option<(&'static str, String)> = None;
-        let mut hand_gun_note: Option<(&'static str, String)> = None;
-        let mut hand_gun_window: Option<((crate::arena::RoomId, u64, u32), f32)> = None;
-        let mut generic_rejection: Option<(&'static str, String)> = None;
-        let mut generic_window: Option<((crate::arena::RoomId, u64, u32), f32)> = None;
-        let prepared = 'prepare: {
-            let room = self
-                .rooms
-                .get(room_id)
-                .ok_or(IdentityError::WrongPhase)?;
-            if room
-                .infinite
-                .as_ref()
-                .is_some_and(|rules| rules.phase() == crate::arena_infinite::ArenaPhase::Ended)
-                || mode_ended
-            {
-                return Ok(Vec::new());
-            }
-            let member = room
-                .members
-                .get(&game.ticket)
-                .ok_or(IdentityError::WrongPhase)?;
-            if !member.entered || member.participation != crate::arena::Participation::Combat {
-                return Ok(Vec::new());
-            }
-            if room.has_spec_perm(attacker, crate::combat_status::COMBAT_SPEC_INVISIBLE) {
-                return Ok(Vec::new());
-            }
-            let garage = crate::blueprints::garage_mode(member.plan.id);
-            let equipped = member
-                .plan
-                .plan
-                .iter()
-                .find(|block| block.block_type == hit.weapon_block_type);
-            let equipped_weapon = equipped.and_then(|block| {
-                self.config
-                    .combat
-                    .weapon(garage, block, EquipmentControl::Player)
-            });
-            if equipped_weapon.as_ref().is_some_and(|weapon| {
-                crate::arena::combat::skill_emitter::manages(weapon.weapon_type_id)
-                    || crate::arena::combat::emp_trap::venture::manages(hit.weapon_block_type, weapon.weapon_type_id)
-                    || identity_airdefence::manages(hit.weapon_block_type, weapon.weapon_type_id)
-                    || crate::arena::combat::balloon_bomb::manages(
-                        hit.weapon_block_type,
-                        weapon.weapon_type_id,
-                    )
-            }) {
-                // These skill endpoints are room-owned. None of the recovered
-                // emitter branches delegates an HP hit to the client.
-                return Ok(Vec::new());
-            }
-            // The physical block first selects its native skill; the action
-            // and profile then follow that skill id. A shared AI weapon id
-            // must not inherit damage from a different physical tier.
-            let action_type = equipped_weapon
-                .as_ref()
-                .and_then(|weapon| self.config.combat.damage_action_id(weapon.weapon_type_id))
-                .or_else(|| self.config.combat.damage_action_id(hit.weapon_block_type))
-                .unwrap_or("damage_4020")
-                .as_bytes()
-                .to_vec();
-            let mut damage = equipped_weapon
-                .as_ref()
-                .and_then(|weapon| weapon.config.damage);
-            let target_ticket = room
-                .members
-                .iter()
-                .find(|(_, member)| member.player.id.get() as u64 == hit.tank_guid)
-                .map(|(ticket, _)| *ticket);
-            let checked_at = Instant::now();
-            let mode = self.mode_matches.get(&room_id);
-            let remote_target = self.remote_bombs.target_block(
-                room_id, room, mode, hit.tank_guid, hit.block_hash, checked_at,
-            );
-            let controlled = self.remote_bombs.collision_proxies(room_id, room, mode, checked_at);
-            let scene = room.geometry.as_deref().or_else(|| {
-                remote_target.as_ref().map(|_| self.arena_geometry.as_ref())
-            });
-            let target_center = if let Some(ticket) = target_ticket {
-                let Some(target) = room.members.get(&ticket) else {
-                    return Ok(Vec::new());
-                };
-                if !target.entered
-                    || target.participation != crate::arena::Participation::Combat
-                    || !target.health.contains_key(&hit.block_hash)
-                {
-                    return Ok(Vec::new());
-                }
-                Some(crate::arena::volley::block_world_position(
-                    target.snapshot,
-                    hit.block_hash,
-                ))
-            } else if let Some(target) = room.bots.actor(hit.tank_guid) {
-                if room
-                    .bots
-                    .health(hit.tank_guid)
-                    .is_none_or(|health| !health.contains_key(&hit.block_hash))
-                {
-                    return Ok(Vec::new());
-                }
-                Some(crate::arena::volley::block_world_position(
-                    target.snapshot(),
-                    hit.block_hash,
-                ))
-            } else {
-                remote_target.map(|target| target.center)
-            };
-            let mut attacker_pos = member.snapshot.pos;
-            // 碧蓝使者 hand guns report Game3020, so the server has to verify
-            // the equipped block, the recovered 250 range, the scene path and
-            // the fire cadence before settling the 200/220 player-measured hit.
-            // The reported block type is classified through the catalog even
-            // when the attacker does not carry it, so a forged hand-gun report
-            // cannot fall back to the generic 40-damage projectile path.
-            if is_hand_gun_report(&self.config.combat, garage, hit.weapon_block_type) {
-                let Some(block) = equipped else {
-                    hand_gun_rejection = Some((
-                        "attacker has no equipped block of the reported type",
-                        format!("reported block type {}", hit.weapon_block_type),
-                    ));
-                    break 'prepare None;
-                };
-                let Some(weapon) =
-                    self.config.combat.weapon(garage, block, EquipmentControl::Player)
-                else {
-                    hand_gun_rejection = Some((
-                        "reported block has no recovered hand-gun row",
-                        format!("reported block type {}", hit.weapon_block_type),
-                    ));
-                    break 'prepare None;
-                };
-                if !is_hand_gun_skill(&weapon.config) {
-                    hand_gun_rejection = Some((
-                        "reported block is not a hand gun",
-                        format!(
-                            "block {} resolves to component {:?}",
-                            hit.weapon_block_type, weapon.config.weapon_component
-                        ),
-                    ));
-                    break 'prepare None;
-                }
-                hand_gun_window = Some((
-                    (room_id, attacker, hit.weapon_block_type),
-                    hand_gun_interval(&weapon.config),
-                ));
-                if let Some(target_center) = target_center {
-                    let range = weapon
-                        .config
-                        .max_distance
-                        .filter(|value| value.is_finite() && *value > 0.0)
-                        .unwrap_or(HAND_GUN_MAX_DISTANCE);
-                    let origin = member
-                        .barrels
-                        .get(&block.id)
-                        .and_then(|barrel| barrel.positions.first().copied())
-                        .unwrap_or(member.snapshot.pos);
-                    let delta = [
-                        target_center[0] - origin[0],
-                        target_center[1] - origin[1],
-                        target_center[2] - origin[2],
-                    ];
-                    let distance = delta.iter().map(|value| value * value).sum::<f32>().sqrt();
-                    if !distance.is_finite() || distance <= 1e-4 {
-                        hand_gun_rejection = Some((
-                            "hand-gun target position is degenerate",
-                            format!("distance {distance}"),
-                        ));
-                        break 'prepare None;
-                    }
-                    if distance > range {
-                        hand_gun_rejection = Some((
-                            "hand-gun target is outside recovered range",
-                            format!("distance {distance:.2} > max_distance {range:.2}"),
-                        ));
-                        break 'prepare None;
-                    }
-                    if let Some(geometry) = scene {
-                        match geometry.raycast(origin, delta, distance) {
-                            crate::arena_geometry::RaySample::Hit {
-                                distance: wall_distance,
-                                ..
-                            } if wall_distance + 0.05 < distance => {
-                                hand_gun_rejection = Some((
-                                    "scene geometry blocks the hand-gun ray",
-                                    format!("wall {wall_distance:.2} < target {distance:.2}"),
-                                ));
-                                break 'prepare None;
-                            }
-                            crate::arena_geometry::RaySample::OutsideDomain if remote_target.is_some() => {
-                                break 'prepare None;
-                            }
-                            crate::arena_geometry::RaySample::OutsideDomain => {
-                                hand_gun_note = Some((
-                                    "scene geometry outside domain; occlusion check skipped",
-                                    format!("origin {origin:?} target {target_center:?}"),
-                                ));
-                            }
-                            crate::arena_geometry::RaySample::Hit { .. }
-                            | crate::arena_geometry::RaySample::Clear => {}
-                        }
-                    } else {
-                        hand_gun_note = Some((
-                            "room has no scene geometry; occlusion check skipped",
-                            format!("room {room_id}"),
-                        ));
-                    }
-                    let first = crate::arena::combat::hitscan::first_block_along_with_controlled_vehicles(
-                        room,
-                        attacker,
-                        origin,
-                        target_center,
-                        range,
-                        &controlled,
-                    );
-                    if first.is_none_or(|first| {
-                        first.target != hit.tank_guid || first.block_hash != hit.block_hash
-                    }) {
-                        hand_gun_rejection = Some((
-                            "hand-gun report does not name the first tank block",
-                            format!(
-                                "reported {}:{}, first {first:?}",
-                                hit.tank_guid, hit.block_hash
-                            ),
-                        ));
-                        break 'prepare None;
-                    }
-                    let Some(measured) = weapon
-                        .config
-                        .damage
-                        .or_else(|| hand_gun_damage(hit.weapon_block_type))
-                    else {
-                        hand_gun_rejection = Some((
-                            "hand-gun block has no recovered HP profile",
-                            format!("reported block type {}", hit.weapon_block_type),
-                        ));
-                        break 'prepare None;
-                    };
-                    damage = Some(measured);
-                    attacker_pos = origin;
-                }
-            } else if let Some(target_center) = target_center {
-                let Some(block) = equipped else {
-                    generic_rejection = Some((
-                        "attacker has no equipped block of the reported type",
-                        format!("reported block type {}", hit.weapon_block_type),
-                    ));
-                    break 'prepare None;
-                };
-                let Some(weapon) =
-                    self.config.combat.weapon(garage, block, EquipmentControl::Player)
-                else {
-                    generic_rejection = Some((
-                        "reported block has no recovered weapon row",
-                        format!("reported block type {}", hit.weapon_block_type),
-                    ));
-                    break 'prepare None;
-                };
-                let Some(recovered_damage) = crate::arena::combat::reported_shot_damage(
-                    hit.weapon_block_type,
-                    weapon.config.damage,
-                ) else {
-                    generic_rejection = Some((
-                        "reported projectile has no resolvable damage",
-                        format!("reported block type {}", hit.weapon_block_type),
-                    ));
-                    break 'prepare None;
-                };
-                damage = Some(recovered_damage);
-                let origin = member
-                    .barrels
-                    .get(&block.id)
-                    .and_then(|barrel| barrel.positions.first().copied())
-                    .unwrap_or(member.snapshot.pos);
-                let delta: [f32; 3] =
-                    std::array::from_fn(|axis| target_center[axis] - origin[axis]);
-                let distance = delta.iter().map(|value| value * value).sum::<f32>().sqrt();
-                if !distance.is_finite() || distance <= 1e-4 {
-                    generic_rejection = Some((
-                        "projectile target position is degenerate",
-                        format!("distance {distance}"),
-                    ));
-                    break 'prepare None;
-                }
-                let range = weapon
-                    .config
-                    .max_distance
-                    .filter(|value| value.is_finite() && *value > 0.0);
-                if let Some(range) = range
-                    && distance > range
-                {
-                    generic_rejection = Some((
-                        "projectile target is outside recovered range",
-                        format!("distance {distance:.2} > max_distance {range:.2}"),
-                    ));
-                    break 'prepare None;
-                }
-                if let Some(geometry) = scene {
-                    let direction = delta.map(|value| value / distance);
-                    match geometry.raycast(origin, direction, distance) {
-                        crate::arena_geometry::RaySample::Hit {
-                            distance: wall_distance,
-                            ..
-                        } if wall_distance + 0.05 < distance => {
-                            generic_rejection = Some((
-                                "scene geometry blocks the projectile ray",
-                                format!("wall {wall_distance:.2} < target {distance:.2}"),
-                            ));
-                            break 'prepare None;
-                        }
-                        crate::arena_geometry::RaySample::OutsideDomain if remote_target.is_some() => {
-                            break 'prepare None;
-                        }
-                        crate::arena_geometry::RaySample::Hit { .. }
-                        | crate::arena_geometry::RaySample::Clear
-                        | crate::arena_geometry::RaySample::OutsideDomain => {}
-                    }
-                }
-                let first = crate::arena::combat::hitscan::first_block_along_with_controlled_vehicles(
-                    room,
-                    attacker,
-                    origin,
-                    target_center,
-                    range.unwrap_or(f32::INFINITY),
-                    &controlled,
-                );
-                if first.is_none_or(|first| {
-                    first.target != hit.tank_guid || first.block_hash != hit.block_hash
-                }) {
-                    generic_rejection = Some((
-                        "projectile report does not name the first tank block",
-                        format!(
-                            "reported {}:{}, first {first:?}",
-                            hit.tank_guid, hit.block_hash
-                        ),
-                    ));
-                    break 'prepare None;
-                }
-                generic_window = reported_shot_interval(
-                    &weapon.config,
-                    &self.config.combat,
-                    garage,
-                )
-                .map(|interval| ((room_id, attacker, hit.weapon_block_type), interval));
-                attacker_pos = origin;
-            }
-            // A reported projectile can also reach a server-owned summon or
-            // deployed turret; Game3020 names it through `tank_guid`.
-            let Some(damage) = damage else {
-                break 'prepare None;
-            };
-            // `damage_vs_building` is its own recovered column. A weapon
-            // without it has no number to apply to a summon, deployed turret
-            // or builder cell, so the module value must not stand in for it.
-            let building_damage = equipped_weapon
-                .as_ref()
-                .and_then(|weapon| self.config.combat.weapon_damage(weapon.weapon_type_id))
-                .and_then(|damage| damage.damage_vs_building);
-            let placed_guid = target_ticket
-                .is_none()
-                .then_some(hit.tank_guid)
-                .filter(|guid| room.bots.actor(*guid).is_none())
-                .filter(|guid| {
-                    self.skill_placements
-                        .get(&room_id)
-                        .is_some_and(|placed| placed.get(*guid).is_some())
-                });
-            if let Some(guid) = placed_guid {
-                if let Some(building_damage) = building_damage {
-                    placed_target = Some((guid, building_damage));
-                } else {
-                    generic_rejection = Some((
-                        "reported weapon has no recovered building damage",
-                        format!("reported block type {}", hit.weapon_block_type),
-                    ));
-                }
-                break 'prepare None;
-            }
-            let remote_weapon = remote_target.and(equipped.map(|block| block.id));
-            Some((damage, action_type, attacker_pos, target_ticket, remote_weapon))
-        };
-        if let Some((guid, damage)) = placed_target {
-            // A placed object is not a tank block, so its bullet key keeps the
-            // target GUID with a zero block hash. The replay check used to run
-            // only on the tank path, which let one projectile body drain a
-            // summon or turret again on every retransmission.
-            let accepted = {
-                let room = self
-                    .rooms
-                    .get_mut(room_id)
-                    .ok_or(IdentityError::WrongPhase)?;
-                room.accept_bullet(attacker, hit.bullet_guid, guid, 0)
-            };
-            if !accepted {
-                return Ok(Vec::new());
-            }
-            if let Some(placed_hit) = self
-                .skill_placements
-                .get_mut(&room_id)
-                .and_then(|placed| placed.hit(guid, damage))
-            {
-                if placed_hit.after_hp <= 0.0 {
-                    placed_frames = Some(placed_hit.item.destroy_frame());
-                } else {
-                    placed_frames = placed_state_frame(&placed_hit);
-                }
-            }
-        }
-        if let Some((reason, detail)) = hand_gun_note {
-            // Hand-gun reports share the 3049 diagnostic set. The key includes
-            // the block type, and a block type resolves to one weapon family.
-            let key = (room_id, attacker, hit.weapon_block_type, reason);
-            if self.auto_gun_notes.insert(key) {
-                eprintln!("hand gun hit accepted with skipped check: {reason} ({detail})");
-            }
-        }
-        if let Some((reason, detail)) = hand_gun_rejection {
-            let key = (room_id, attacker, hit.weapon_block_type, reason);
-            if self.auto_gun_notes.insert(key) {
-                eprintln!("hand gun hit not settled: {reason} ({detail})");
-            }
-            return Ok(Vec::new());
-        }
-        if let Some((reason, detail)) = generic_rejection {
-            let key = (room_id, attacker, hit.weapon_block_type, reason);
-            if self.auto_gun_notes.insert(key) {
-                eprintln!("projectile hit not settled: {reason} ({detail})");
-            }
-            return Ok(Vec::new());
-        }
-        let mut sender_frames = Vec::new();
-        if let Some(frame) = placed_frames {
-            let recipients: Vec<_> = self
-                .rooms
-                .get(room_id)
-                .map(|room| {
-                    room.members
-                        .iter()
-                        .filter(|(ticket, member)| {
-                            member.entered
-                                && **ticket != game.ticket
-                                && self
-                                    .game_sessions
-                                    .get(*ticket)
-                                    .is_some_and(Option::is_some)
-                        })
-                        .map(|(ticket, _)| *ticket)
-                        .collect()
-                })
-                .unwrap_or_default();
-            for ticket in recipients {
-                self.deliver(ticket, vec![frame.clone()])?;
-            }
-            sender_frames.push(encoded_response(frame));
-        }
-        let Some((damage, action_type, attacker_pos, target_ticket, remote_weapon)) = prepared else {
-            return Ok(sender_frames);
-        };
-        let now = Instant::now();
-        if let Some((window_key, interval)) = hand_gun_window {
-            if self
-                .auto_gun_last_hit
-                .get(&window_key)
-                .is_some_and(|last| now.duration_since(*last).as_secs_f32() < interval)
-            {
-                return Ok(Vec::new());
-            }
-        }
-        if let Some((window_key, interval)) = generic_window {
-            if self
-                .auto_gun_last_hit
-                .get(&window_key)
-                .is_some_and(|last| now.duration_since(*last).as_secs_f32() < interval)
-            {
-                return Ok(Vec::new());
-            }
-        }
-        if let Some(weapon) = remote_weapon {
-            let room = self.rooms.get_mut(room_id).ok_or(IdentityError::WrongPhase)?;
-            if !room.accept_bullet(attacker, hit.bullet_guid, hit.tank_guid, hit.block_hash) {
-                return Ok(Vec::new());
-            }
-            let Some(applied) = self.remote_bombs.settle_validated_player_hit(
-                room_id, room, self.mode_matches.get(&room_id), game, weapon,
-                (hit.tank_guid, hit.block_hash), &self.config.combat, now,
-            ) else {
-                return Ok(Vec::new());
-            };
-            if let Some((key, _)) = hand_gun_window.or(generic_window) {
-                self.auto_gun_last_hit.insert(key, now);
-            }
-            for frame in applied.frames {
-                self.broadcast_room(room_id, frame.clone(), Some(game.ticket))?;
-                sender_frames.push(encoded_response(frame));
-            }
-            return Ok(sender_frames);
-        }
-        let hit = {
-            let room = self
-                .rooms
-                .get_mut(room_id)
-                .ok_or(IdentityError::WrongPhase)?;
-            if !room.accept_bullet(attacker, hit.bullet_guid, hit.tank_guid, hit.block_hash) {
-                return Ok(Vec::new());
-            }
-            let break_core = mode_active
-                || !room.infinite.as_ref().is_some_and(|rules| {
-                    rules.phase() == crate::arena_infinite::ArenaPhase::Running
-                });
-            let outcome = match target_ticket {
-                Some(ticket) => room.resolve_member_hit(
-                    ticket,
-                    hit.block_hash,
-                    damage,
-                    &action_type,
-                    attacker,
-                    attacker_pos,
-                    break_core,
-                    &self.config.combat,
-                ),
-                None => room.resolve_bot_hit_from(
-                    attacker,
-                    hit.tank_guid,
-                    hit.block_hash,
-                    damage,
-                    &action_type,
-                    break_core,
-                    &self.config.combat,
-                ),
-            };
-            let Some(outcome) = outcome else {
-                return Ok(Vec::new());
-            };
-            Some((
-                outcome,
-                crate::arena_infinite::DamageSource::shot_by(attacker, hit.weapon_block_type),
-                unix_millis()? as f64 / 1000.0,
-            ))
-        };
-        if let Some((window_key, _)) = hand_gun_window {
-            self.auto_gun_last_hit.insert(window_key, now);
-        }
-        if let Some((window_key, _)) = generic_window {
-            self.auto_gun_last_hit.insert(window_key, now);
-        }
-        let Some(hit) = hit else {
-            return Ok(Vec::new());
-        };
-        let applied = self.room_hit_tick(room_id, hit.0, hit.1, hit.2)?;
-        self.apply_arena_tick(room_id, Some(game.ticket), applied)
-    }
-
-    /// Game3023 `s_bullet_hit_shield`: the client names the tank block its
-    /// projectile reached (`tank_guid`, `block_guid`) but sends no bullet id.
-    /// The block GUID is enough for the original HP settlement, so this hits
-    /// the named block exactly once per report.
-    fn game_bullet_hit_shield(
-        &mut self,
-        game: &GameSession,
-        payload: &[u8],
-    ) -> Result<Vec<ClearFrame>, IdentityError> {
-        use crate::arena::combat::EquipmentControl;
-        let hit = crate::arena::combat::decode_shield_hit(payload)
-            .map_err(|_| IdentityError::Protocol)?;
-        let Some(room_id) = game.arena else {
-            return Ok(Vec::new());
-        };
-        if game.leaving_arena {
-            return Ok(Vec::new());
-        }
-        let attacker = game.player.get() as u64;
-        if hit.tank_guid == 0
-            || hit.tank_guid == attacker
-            || hit.block_guid == 0
-            || crate::arena::combat::missile_action::is_player_guided(hit.weapon_block_type)
-            || crate::arena::combat::room_settles_player_projectile_damage(hit.weapon_block_type)
-            || hit.weapon_block_type == crate::arena::combat::charge_ray_runtime::WEAPON_TYPE
-            || hit.weapon_block_type == identity_piercing_ray_3104010::WEAPON_TYPE
-            || identity_stage_gatling::owns(game, hit.weapon_block_type)
-        {
-            return Ok(Vec::new());
-        }
-        if self
-            .mode_matches
-            .get(&room_id)
-            .is_some_and(modes::ModeMatch::is_preparing_capture)
-        {
-            return Ok(Vec::new());
-        }
-        let mode_ended = self
-            .mode_matches
-            .get(&room_id)
-            .is_some_and(modes::ModeMatch::is_ended);
-        let hit = {
-            let room = self
-                .rooms
-                .get_mut(room_id)
-                .ok_or(IdentityError::WrongPhase)?;
-            if room
-                .infinite
-                .as_ref()
-                .is_some_and(|rules| rules.phase() == crate::arena_infinite::ArenaPhase::Ended)
-                || mode_ended
-            {
-                return Ok(Vec::new());
-            }
-            let member = room
-                .members
-                .get(&game.ticket)
-                .ok_or(IdentityError::WrongPhase)?;
-            if !member.entered
-                || member.participation != crate::arena::Participation::Combat
-                || member.dismantled
-            {
-                return Ok(Vec::new());
-            }
-            if room.has_spec_perm(attacker, crate::combat_status::COMBAT_SPEC_INVISIBLE) {
-                return Ok(Vec::new());
-            }
-            let garage = crate::blueprints::garage_mode(member.plan.id);
-            let weapon_block = member
-                .plan
-                .plan
-                .iter()
-                .find(|block| {
-                    block.block_type == hit.weapon_block_type
-                        && <[i16; 3]>::try_from(block.position.as_slice())
-                            .is_ok_and(|grid| {
-                                crate::arena::combat::grid_position_key(grid)
-                                    == hit.weapon_hash
-                            })
-                });
-            let weapon = weapon_block.and_then(|block| {
-                self.config
-                    .combat
-                    .weapon(garage, block, EquipmentControl::Player)
-            });
-            if weapon.as_ref().is_some_and(|weapon| {
-                crate::arena::combat::skill_emitter::manages(weapon.weapon_type_id)
-                    || crate::arena::combat::emp_trap::venture::manages(hit.weapon_block_type, weapon.weapon_type_id)
-                    || identity_airdefence::manages(hit.weapon_block_type, weapon.weapon_type_id)
-                    || crate::arena::combat::balloon_bomb::manages(
-                        hit.weapon_block_type,
-                        weapon.weapon_type_id,
-                    )
-            }) {
-                return Ok(Vec::new());
-            }
-            let emitter_matches = std::str::from_utf8(&hit.emitter_type)
-                .ok()
-                .is_some_and(|name| {
-                    weapon.as_ref().is_some_and(|weapon| {
-                        shield_emitter_matches(
-                            name,
-                            weapon.weapon_type_id,
-                            hit.weapon_block_type,
-                        )
-                    })
-                });
-            if !emitter_matches {
-                return Ok(Vec::new());
-            }
-            // Game3023 settles the independent `shield` attribute, never block
-            // HP. Only the recovered shield columns count: `attr_subshield_*`
-            // (`shield_damage`) or the weapon table's `damage_vs_shield`. The
-            // generic `weapon_damage`/`DAMAGE_4020` fallback is HP damage and
-            // must not leak into the pool.
-            let pool_damage = self
-                .config
-                .combat
-                .shield_damage_for_action(&hit.emitter_type)
-                .or_else(|| {
-                    weapon.as_ref().and_then(|weapon| {
-                        self.config
-                            .combat
-                            .weapon_damage(weapon.weapon_type_id)
-                            .and_then(|damage| damage.damage_vs_shield)
-                    })
-                });
-            let Some(pool_damage) = pool_damage.filter(|damage| *damage > 0) else {
-                return Ok(Vec::new());
-            };
-            let hit_interval = weapon.as_ref().and_then(|weapon| {
-                reported_shot_interval(&weapon.config, &self.config.combat, garage)
-            });
-            let attacker_pos = member.snapshot.pos;
-            let now = Instant::now();
-            let window_key = (room_id, attacker, hit.weapon_block_type);
-            if let Some(interval) = hit_interval
-                && self
-                    .shield_hit_last
-                    .get(&window_key)
-                    .is_some_and(|last| now.duration_since(*last).as_secs_f32() < interval)
-            {
-                return Ok(Vec::new());
-            }
-            let target_ticket = room
-                .members
-                .iter()
-                .find(|(_, member)| member.player.id.get() as u64 == hit.tank_guid)
-                .map(|(ticket, _)| *ticket);
-            // A shield report is still a hostile hit: dead competitors and
-            // same-team tanks must not drain an ordinary shield pool.
-            if !crate::arena::combat::hitscan::targetable_enemy(room, attacker, hit.tank_guid) {
-                return Ok(Vec::new());
-            }
-            // `ult_shield_actions` carries no `attr_subshield_*` and no
-            // block-damage action, so a Game3023 against the 3307010 barrier
-            // neither drains energy nor lowers the block's HP. Only the
-            // `海王盾` family settles damage.
-            let block_hash = match target_ticket {
-                Some(ticket) => room.members[&ticket]
-                    .health
-                    .iter()
-                    .find(|(_, block)| block.block_guid == hit.block_guid)
-                    .filter(|(_, block)| {
-                        crate::arena::combat::is_shield_block(block.block_type)
-                            && !crate::arena::combat::is_ult_shield_block(block.block_type)
-                            && crate::combat_shield::ordinary_shield_capacity(block.block_type)
-                                .is_some()
-                    })
-                    .map(|(hash, _)| *hash),
-                None => room.bots.health(hit.tank_guid).and_then(|health| {
-                    health
-                        .iter()
-                        .find(|(_, block)| block.block_guid == hit.block_guid)
-                        .filter(|(_, block)| {
-                            crate::arena::combat::is_shield_block(block.block_type)
-                                && !crate::arena::combat::is_ult_shield_block(block.block_type)
-                                && crate::combat_shield::ordinary_shield_capacity(block.block_type)
-                                    .is_some()
-                        })
-                        .map(|(hash, _)| *hash)
-                }),
-            };
-            let Some(block_hash) = block_hash.filter(|block_hash| {
-                shield_hit_preflight(
-                    room,
-                    attacker_pos,
-                    hit.tank_guid,
-                    *block_hash,
-                    weapon.as_ref().and_then(|weapon| weapon.config.max_distance),
-                )
-            }) else {
-                return Ok(Vec::new());
-            };
-            // The shared routed settlement owns the `IMMUTE`, revive and
-            // creative-duel gates; `room_hit_tick` owns reveal/cancel-repair.
-            let outcome = match target_ticket {
-                Some(ticket) => room.resolve_member_shield_hit(
-                    ticket,
-                    block_hash,
-                    pool_damage,
-                    &hit.emitter_type,
-                    attacker,
-                    attacker_pos,
-                    &self.config.combat,
-                ),
-                None => room.resolve_bot_shield_hit(
-                    attacker,
-                    hit.tank_guid,
-                    block_hash,
-                    pool_damage,
-                    &hit.emitter_type,
-                    &self.config.combat,
-                ),
-            };
-            let Some(outcome) = outcome else {
-                return Ok(Vec::new());
-            };
-            self.shield_hit_last.insert(window_key, now);
-            Some((
-                outcome,
-                crate::arena_infinite::DamageSource::shot_by(attacker, hit.weapon_block_type),
-                unix_millis()? as f64 / 1000.0,
-            ))
-        };
-        let Some((outcome, source, hit_at)) = hit else {
-            return Ok(Vec::new());
-        };
-        let applied = self.room_hit_tick(room_id, outcome, source, hit_at)?;
-        self.apply_arena_tick(room_id, Some(game.ticket), applied)
     }
 
     /// Game3053 `s_ice_wall_skill_perform { owner_id:uint64, pos:vector3,
@@ -15207,7 +15165,7 @@ impl IdentityCore {
                 return Ok(Vec::new());
             };
             let guid = arena_skills::next_placed_guid();
-            let frames = match arena_skills::projection_frames(
+            let (frames, gun) = match arena_skills::projection_frames(
                 guid,
                 owner,
                 tank_type,
@@ -15246,7 +15204,8 @@ impl IdentityCore {
             let placed = self.skill_placements.entry(room_id).or_default();
             let removed =
                 placed.trim_owner_block(owner, projection.block_guid, limit.saturating_sub(1));
-            placed.insert(arena_skills::PlacedItem {
+            let grid = <[i16; 3]>::try_from(gun.position.as_slice()).map_err(|_| IdentityError::Protocol)?;
+            let turret = arena_skills::PlacedItem {
                 guid,
                 owner,
                 block_guid: projection.block_guid,
@@ -15255,9 +15214,11 @@ impl IdentityCore {
                 rot,
                 hp: robot_hp,
                 max_hp: robot_hp,
-                block_hash: None,
+                block_hash: Some(crate::arena::combat::grid_position_key(grid)),
                 created: now,
-            });
+            };
+            placed.insert(turret.clone());
+            self.projection_schedule.bind(room_id, &turret, gun, frames, member.snapshot.frame_cnt);
             if let Some(cd) = projection
                 .config
                 .cd
@@ -15271,27 +15232,18 @@ impl IdentityCore {
             if let Some(body) = state.ammunition_message(projection.block_guid) {
                 output.push(encoded_response(body));
             }
-            for item in &removed {
-                output.push(encoded_response(item.delete_frame()));
-            }
-            output.extend(frames.iter().cloned().map(encoded_response));
-            let recipients: Vec<_> = room
-                .members
-                .iter()
-                .filter(|(_, member)| {
-                    member.entered && member.participation == crate::arena::Participation::Combat
-                })
-                .map(|(ticket, _)| *ticket)
-                .collect();
-            for ticket in recipients {
-                if ticket == game.ticket {
+            let retired: Vec<_> = removed.iter().flat_map(arena_skills::PlacedItem::removal_frames).collect();
+            output.extend(retired.iter().cloned().map(encoded_response));
+            output.extend(self.projection_schedule.snapshot(room_id, room, &turret, owner)
+                .into_iter().map(encoded_response));
+            for (&ticket, observer) in &room.members {
+                if ticket == game.ticket || !observer.entered {
                     continue;
                 }
-                let mut batch: Vec<Vec<u8>> = removed
-                    .iter()
-                    .map(arena_skills::PlacedItem::delete_frame)
-                    .collect();
-                batch.extend(frames.iter().cloned());
+                let mut batch = retired.clone();
+                batch.extend(self.projection_schedule.snapshot(
+                    room_id, room, &turret, observer.player.id.get() as u64,
+                ));
                 batch.push(crate::arena_messages::skill_other_success(
                     projection.block_guid,
                 ));
@@ -15315,6 +15267,13 @@ impl IdentityCore {
     ) -> Result<Vec<ClearFrame>, IdentityError> {
         use crate::arena::combat::EquipmentControl;
         let now = Instant::now();
+        if game.arena.is_some_and(|room_id| {
+            self.mode_matches
+                .get(&room_id)
+                .is_some_and(|mode| !mode.weapons_allowed())
+        }) {
+            return Ok(Vec::new());
+        }
         if !game.leaving_arena {
             let mut remote_bombs = std::mem::take(&mut self.remote_bombs);
             let routed = self.route_remote_bomb_detonation(&mut remote_bombs, game, payload, now);
@@ -15649,17 +15608,17 @@ impl IdentityCore {
         ticket: crate::arena::MemberId,
     ) -> Result<Vec<(bool, Vec<u8>)>, IdentityError> {
         let now = unix_millis()? as f64 / 1000.0;
-        let Some(room) = self.rooms.get_mut(room_id) else {
+        let Some(room) = self.rooms.get(room_id) else {
             return Ok(Vec::new());
         };
-        let (position, carried) = {
+        let (position, carried, player) = {
             let Some(member) = room.members.get(&ticket) else {
                 return Ok(Vec::new());
             };
             if !member.entered || member.dismantled {
                 return Ok(Vec::new());
             }
-            (member.snapshot.pos, member.carried_repair_kit)
+            (member.snapshot.pos, member.carried_repair_kit, member.player.id)
         };
         if carried.is_some() {
             return Ok(Vec::new());
@@ -15672,6 +15631,7 @@ impl IdentityCore {
                 (kit.position[0] - position[0]).powi(2) + (kit.position[2] - position[2]).powi(2)
                     <= crate::arena::REPAIR_KIT_TRIGGER_DISTANCE.powi(2)
             })
+            .filter(|kit| self.online_can_claim_item(room_id, kit.guid, player))
             .min_by(|left, right| {
                 let distance = |kit: &crate::arena::RepairKit| {
                     (kit.position[0] - position[0]).powi(2)
@@ -15681,6 +15641,9 @@ impl IdentityCore {
             })
             .map(|kit| kit.guid)
         else {
+            return Ok(Vec::new());
+        };
+        let Some(room) = self.rooms.get_mut(room_id) else {
             return Ok(Vec::new());
         };
         if !room.consume_repair_kit(kit_guid, now) {
@@ -15938,481 +15901,6 @@ impl IdentityCore {
             .map_err(IdentityError::Store)?;
         Ok(Vec::new())
     }
-    /// Game3049 `s_auto_gun_hit_target`: the native auto gun
-    /// (`weapon_auto_shoot` / `weapon_big_auto_gun`) reports the block its
-    /// turret hit. Without this branch the private server dropped every turret
-    /// hit, so auto guns looked silent in a match. Settlement mirrors Game3020
-    /// and observers get Game373 `c_auto_gun_performance`.
-    fn game_auto_gun_hit(
-        &mut self,
-        game: &GameSession,
-        payload: &[u8],
-    ) -> Result<Vec<ClearFrame>, IdentityError> {
-        use crate::arena::combat::EquipmentControl;
-        let Some(hit) = decode_auto_gun_hit(payload) else {
-            eprintln!("auto gun hit ignored: undecodable report");
-            return Ok(Vec::new());
-        };
-        let AutoGunHit {
-            weapon_block_type,
-            hit_tank,
-            hit_block_hash,
-            is_shield,
-        } = hit;
-        let Some(room_id) = game.arena else {
-            return Ok(Vec::new());
-        };
-        if game.leaving_arena || hit_tank == 0 {
-            return Ok(Vec::new());
-        }
-        if self
-            .mode_matches
-            .get(&room_id)
-            .is_some_and(modes::ModeMatch::is_preparing_capture)
-        {
-            return Ok(Vec::new());
-        }
-        let attacker = game.player.get() as u64;
-        if hit_tank == attacker {
-            return Ok(Vec::new());
-        }
-        // Native shield/hull flags occupy the top bits of the uint64 field;
-        // only the 30-bit grid position is a health-map key.
-        let block_hash =
-            (hit_block_hash as u32) & crate::arena::combat::BLOCK_POSITION_MASK;
-        let mode_ended = self
-            .mode_matches
-            .get(&room_id)
-            .is_some_and(modes::ModeMatch::is_ended);
-
-        let mut rejection: Option<(&'static str, String)> = None;
-        let mut note: Option<(&'static str, String)> = None;
-        let prepared = 'prepare: {
-            let room = self
-                .rooms
-                .get(room_id)
-                .ok_or(IdentityError::WrongPhase)?;
-            if room
-                .infinite
-                .as_ref()
-                .is_some_and(|rules| rules.phase() == crate::arena_infinite::ArenaPhase::Ended)
-                || mode_ended
-            {
-                return Ok(Vec::new());
-            }
-            let member = room
-                .members
-                .get(&game.ticket)
-                .ok_or(IdentityError::WrongPhase)?;
-            if !member.entered
-                || member.participation != crate::arena::Participation::Combat
-                || member.dismantled
-            {
-                return Ok(Vec::new());
-            }
-            let Some(block) = member
-                .plan
-                .plan
-                .iter()
-                .find(|block| block.block_type == weapon_block_type)
-            else {
-                rejection = Some((
-                    "attacker has no equipped block of the reported type",
-                    format!("reported block type {weapon_block_type}"),
-                ));
-                break 'prepare None;
-            };
-            let garage = crate::blueprints::garage_mode(member.plan.id);
-            let Some(weapon) = self
-                .config
-                .combat
-                .weapon(garage, block, EquipmentControl::Player)
-            else {
-                rejection = Some((
-                    "reported block has no recovered weapon row",
-                    format!("reported block type {weapon_block_type}"),
-                ));
-                break 'prepare None;
-            };
-            if !is_auto_gun_skill(&weapon.config) {
-                rejection = Some((
-                    "reported block is not an auto gun",
-                    format!(
-                        "block {} resolves to skill {:?}",
-                        weapon_block_type,
-                        weapon.config.skill_type.as_deref()
-                    ),
-                ));
-                break 'prepare None;
-            }
-            if room.has_spec_perm(
-                attacker,
-                crate::combat_status::COMBAT_SPEC_CANT_AUTO_SHOOT,
-            ) || room.has_spec_perm(attacker, crate::combat_status::COMBAT_SPEC_INVISIBLE)
-                || room.has_spec_perm(attacker, crate::combat_status::COMBAT_SPEC_LOCK_BAN)
-            {
-                rejection = Some((
-                    "auto gun is disabled by the attacker's active buff",
-                    format!("attacker {attacker}"),
-                ));
-                break 'prepare None;
-            }
-            let Some(range) = weapon
-                .config
-                .max_distance
-                .filter(|value| value.is_finite() && *value > 0.0)
-                .or_else(|| (weapon_block_type == 4020).then_some(AUTO_GUN_MAX_DISTANCE_4020))
-            else {
-                rejection = Some((
-                    "auto gun has no recovered max_distance",
-                    format!("block {weapon_block_type}"),
-                ));
-                break 'prepare None;
-            };
-            let (target_center, target_ticket, target_block) = if let Some(target) = room
-                .members
-                .values()
-                .find(|member| member.player.id.get() as u64 == hit_tank)
-            {
-                let Some(target_block) = target.health.get(&block_hash).cloned() else {
-                    return Ok(Vec::new());
-                };
-                if !target.entered
-                    || target.participation != crate::arena::Participation::Combat
-                {
-                    return Ok(Vec::new());
-                }
-                (
-                    crate::arena::volley::block_world_position(target.snapshot, block_hash),
-                    room.members
-                        .iter()
-                        .find(|(_, member)| member.player.id.get() as u64 == hit_tank)
-                        .map(|(ticket, _)| *ticket),
-                    target_block,
-                )
-            } else if let Some(target) = room.bots.actor(hit_tank) {
-                let Some(target_block) = room
-                    .bots
-                    .health(hit_tank)
-                    .and_then(|health| health.get(&block_hash).cloned())
-                else {
-                    return Ok(Vec::new());
-                };
-                (
-                    crate::arena::volley::block_world_position(target.snapshot(), block_hash),
-                    None,
-                    target_block,
-                )
-            } else {
-                return Ok(Vec::new());
-            };
-            if !crate::arena::combat::hitscan::targetable_enemy(room, attacker, hit_tank) {
-                rejection = Some((
-                    "auto-gun target is not an alive enemy",
-                    format!("target {hit_tank}"),
-                ));
-                break 'prepare None;
-            }
-            if room.has_spec_perm(
-                hit_tank,
-                crate::combat_status::COMBAT_SPEC_LOCK_FREE,
-            ) || room.has_spec_perm(hit_tank, crate::combat_status::COMBAT_SPEC_INVISIBLE)
-            {
-                rejection = Some((
-                    "auto gun target is not lockable",
-                    format!("target {hit_tank}"),
-                ));
-                break 'prepare None;
-            }
-            let origin = match <[i16; 3]>::try_from(block.position.as_slice()) {
-                Ok(grid) => crate::arena::volley::block_world_position(
-                    member.snapshot,
-                    crate::arena::combat::grid_position_key(grid),
-                ),
-                Err(_) => member.snapshot.pos,
-            };
-            let delta = [
-                target_center[0] - origin[0],
-                target_center[1] - origin[1],
-                target_center[2] - origin[2],
-            ];
-            let distance = delta.iter().map(|value| value * value).sum::<f32>().sqrt();
-            if !distance.is_finite() || distance <= 1e-4 {
-                rejection = Some((
-                    "auto-gun target position is degenerate",
-                    format!("distance {distance}"),
-                ));
-                break 'prepare None;
-            }
-            if distance > range {
-                rejection = Some((
-                    "auto-gun target is outside recovered range",
-                    format!("distance {distance:.2} > max_distance {range:.2}"),
-                ));
-                break 'prepare None;
-            }
-            if let Some(geometry) = room.geometry.as_deref() {
-                match geometry.raycast(origin, delta, distance) {
-                    crate::arena_geometry::RaySample::Hit {
-                        distance: wall_distance,
-                        ..
-                    } if wall_distance + 0.05 < distance => {
-                        rejection = Some((
-                            "scene geometry blocks the auto-gun ray",
-                            format!(
-                                "wall {wall_distance:.2} < target {distance:.2}"
-                            ),
-                        ));
-                        break 'prepare None;
-                    }
-                    crate::arena_geometry::RaySample::OutsideDomain => {
-                        note = Some((
-                            "scene geometry outside domain; occlusion check skipped",
-                            format!("origin {origin:?} target {target_center:?}"),
-                        ));
-                    }
-                    crate::arena_geometry::RaySample::Hit { .. }
-                    | crate::arena_geometry::RaySample::Clear => {}
-                }
-            } else {
-                note = Some((
-                    "room has no scene geometry; occlusion check skipped",
-                    format!("room {room_id}"),
-                ));
-            }
-            let target_is_shield =
-                crate::arena::combat::is_shield_block(target_block.block_type);
-            // The ult barrier has no shield-damage or block-damage action, so
-            // an auto-gun hit on it settles nothing.
-            if crate::arena::combat::is_ult_shield_block(target_block.block_type) {
-                rejection = Some((
-                    "ult shield absorbs the auto-gun hit without block damage",
-                    format!("block_type={}", target_block.block_type),
-                ));
-                break 'prepare None;
-            }
-            if is_shield && !target_is_shield {
-                rejection = Some((
-                    "auto-gun shield flag does not match the target block",
-                    format!(
-                        "is_shield={is_shield} block_type={}",
-                        target_block.block_type
-                    ),
-                ));
-                break 'prepare None;
-            }
-            // A shield block is a collision surface in front of the hull even
-            // when its projected barrier is closed, so the first-block ray
-            // only applies to non-shield blocks.
-            if !target_is_shield
-                && let Some(first) = crate::arena::combat::hitscan::first_block_along(
-                    room,
-                    attacker,
-                    origin,
-                    target_center,
-                    range,
-                )
-                && (first.target != hit_tank || first.block_hash != block_hash)
-            {
-                rejection = Some((
-                    "auto-gun report does not name the first tank block",
-                    format!(
-                        "reported {}:{block_hash}, first {}:{}",
-                        hit_tank, first.target, first.block_hash
-                    ),
-                ));
-                break 'prepare None;
-            }
-            let damage_action = self
-                .config
-                .combat
-                .damage_action_id(weapon.weapon_type_id)
-                .or_else(|| self.config.combat.damage_action_id(weapon_block_type))
-                .unwrap_or("damage_4020");
-            // A shield target consumes only the recovered shield columns; the
-            // `DAMAGE_4020` compatibility fallback is HP damage and must not
-            // reach the pool. The action row resolves the server-performed
-            // emitter first (`damage_1062 -> fake_raycast_emit_1062 = 330`);
-            // the weapon-level column stays as the older fallback. A shield
-            // hit with no recovered shield damage is rejected instead of being
-            // turned into hull damage.
-            let pool_damage = if target_is_shield {
-                let Some(damage) = self
-                    .config
-                    .combat
-                    .shield_damage_for_action(damage_action.as_bytes())
-                    .or_else(|| {
-                        self.config
-                            .combat
-                            .shield_damage(weapon.weapon_type_id)
-                    })
-                    .or_else(|| {
-                        self.config
-                            .combat
-                            .weapon_damage(weapon.weapon_type_id)
-                            .and_then(|damage| damage.damage_vs_shield)
-                    })
-                    .filter(|damage| *damage > 0)
-                else {
-                    rejection = Some((
-                        "auto-gun shield hit has no recovered shield damage",
-                        format!("block {weapon_block_type}"),
-                    ));
-                    break 'prepare None;
-                };
-                Some(damage)
-            } else {
-                None
-            };
-            let damage = if target_is_shield {
-                0
-            } else {
-                weapon
-                    .config
-                    .damage
-                    .unwrap_or(crate::arena::combat::DAMAGE_4020)
-            };
-            Some((
-                damage,
-                pool_damage,
-                damage_action.as_bytes().to_vec(),
-                auto_gun_interval(&weapon.config, &self.config.combat, garage),
-                origin,
-                target_ticket,
-            ))
-        };
-        if let Some((reason, detail)) = note {
-            let key = (room_id, attacker, weapon_block_type, reason);
-            if self.auto_gun_notes.insert(key) {
-                eprintln!("auto gun hit accepted with skipped check: {reason} ({detail})");
-            }
-        }
-        if let Some((reason, detail)) = rejection {
-            let key = (room_id, attacker, weapon_block_type, reason);
-            if self.auto_gun_notes.insert(key) {
-                eprintln!("auto gun hit not settled: {reason} ({detail})");
-            }
-            return Ok(Vec::new());
-        }
-        let Some((damage, pool_damage, action_type, interval, origin, target_ticket)) = prepared
-        else {
-            return Ok(Vec::new());
-        };
-        let now = Instant::now();
-        let window_key = (room_id, attacker, weapon_block_type);
-        if self
-            .auto_gun_last_hit
-            .get(&window_key)
-            .is_some_and(|last| now.duration_since(*last).as_secs_f32() < interval)
-        {
-            return Ok(Vec::new());
-        }
-        let (hit, recipients) = {
-            let room = self
-                .rooms
-                .get_mut(room_id)
-                .ok_or(IdentityError::WrongPhase)?;
-            if let Some(pool_damage) = pool_damage {
-                // The routed shield settlement owns the `IMMUTE`, revive and
-                // creative-duel gates; `room_hit_tick` owns reveal and
-                // repair cancellation, so this path matches the HP path.
-                let outcome = match target_ticket {
-                    Some(ticket) => room.resolve_member_shield_hit(
-                        ticket,
-                        block_hash,
-                        pool_damage,
-                        &action_type,
-                        attacker,
-                        origin,
-                        &self.config.combat,
-                    ),
-                    None => room.resolve_bot_shield_hit(
-                        attacker,
-                        hit_tank,
-                        block_hash,
-                        pool_damage,
-                        &action_type,
-                        &self.config.combat,
-                    ),
-                };
-                let Some(outcome) = outcome else {
-                    return Ok(Vec::new());
-                };
-                (
-                    Some((
-                        outcome,
-                        crate::arena_infinite::DamageSource::shot_by(
-                            attacker,
-                            weapon_block_type,
-                        ),
-                        unix_millis()? as f64 / 1000.0,
-                    )),
-                    Vec::new(),
-                )
-            } else {
-                let attacker_pos = origin;
-                let rules_running = room.infinite.as_ref().is_some_and(|rules| {
-                    rules.phase() == crate::arena_infinite::ArenaPhase::Running
-                });
-                let outcome = match target_ticket {
-                    Some(ticket) => room.resolve_member_hit(
-                        ticket,
-                        block_hash,
-                        damage,
-                        &action_type,
-                        attacker,
-                        attacker_pos,
-                        !rules_running,
-                        &self.config.combat,
-                    ),
-                    None => room.resolve_bot_hit_from(
-                        attacker,
-                        hit_tank,
-                        block_hash,
-                        damage,
-                        &action_type,
-                        !rules_running,
-                        &self.config.combat,
-                    ),
-                };
-                let Some(outcome) = outcome else {
-                    return Ok(Vec::new());
-                };
-                let applied = (
-                    outcome,
-                    crate::arena_infinite::DamageSource::shot_by(attacker, weapon_block_type),
-                    unix_millis()? as f64 / 1000.0,
-                );
-                let recipients: Vec<_> = room
-                    .members
-                    .iter()
-                    .filter(|(ticket, member)| {
-                        **ticket != game.ticket
-                            && member.entered
-                            && member.participation == crate::arena::Participation::Combat
-                    })
-                    .map(|(ticket, _)| *ticket)
-                    .collect();
-                (Some(applied), recipients)
-            }
-        };
-        self.auto_gun_last_hit.insert(window_key, now);
-        let performance = crate::arena_messages::auto_gun_performance(
-            attacker,
-            hit_tank,
-            hit_block_hash,
-            is_shield,
-        );
-        for ticket in recipients {
-            self.deliver(ticket, vec![performance.clone()])?;
-        }
-        let Some(hit) = hit else {
-            return Ok(Vec::new());
-        };
-        let applied = self.room_hit_tick(room_id, hit.0, hit.1, hit.2)?;
-        self.apply_arena_tick(room_id, Some(game.ticket), applied)
-    }
-
     /// Game3030 `s_missile_fire`: the launcher reports its spawn pose. The
     /// ledger binds the missile's damage row from the launcher block the
     /// member really owns; nothing is settled here.
@@ -16428,6 +15916,13 @@ impl IdentityCore {
             return Ok(Vec::new());
         };
         if game.leaving_arena {
+            return Ok(Vec::new());
+        }
+        if self
+            .mode_matches
+            .get(&room_id)
+            .is_some_and(|mode| !mode.weapons_allowed())
+        {
             return Ok(Vec::new());
         }
         let room = self
@@ -16573,6 +16068,11 @@ impl IdentityCore {
             return Ok(Vec::new());
         }
         let owner = game.player.get() as u64;
+        if room.match_type() == 800 && room.map_scene_id() == 130
+            && self.native_physics_qa.is_some_and(|qa| qa.player == game.player)
+        {
+            identity_native_physics_qa::trial_projectile(None, mv.pos, "missile_report");
+        }
         if let Some(missiles) = self.aoi_missiles.get_mut(&room_id)
             && missiles.guided.contains(owner, mv.bullet_id)
         {
@@ -16720,8 +16220,8 @@ impl IdentityCore {
         Ok(Vec::new())
     }
 
-    /// Game3032 names an ending missile. Damage requires a contact already
-    /// corroborated by the room geometry and the reported flight segment.
+    /// Game3032 names an ending missile. Check the trial missile's nose
+    /// before retiring the track. Never treat an end report as a collision.
     fn game_missile_explode(
         &mut self,
         game: &GameSession,
@@ -16734,6 +16234,15 @@ impl IdentityCore {
         };
         if game.leaving_arena {
             return Ok(Vec::new());
+        }
+        let owner = game.player.get() as u64;
+        if let Some(room) = self.rooms.get_mut(room_id)
+            && room.match_type() == 800 && room.map_scene_id() == 130
+            && let Some(geometry) = room.geometry.clone()
+            && let Some(missiles) = self.aoi_missiles.get_mut(&room_id)
+            && missiles.replay.get(&bullet_id).is_some_and(|m| m.owner == owner && m.weapon == 1004060)
+        {
+            missiles.guided.trial_nose(owner, bullet_id, room, &geometry);
         }
         self.finish_room_missile(game, room_id, bullet_id)
     }
@@ -16756,6 +16265,7 @@ impl IdentityCore {
         let Some(missiles) = self.aoi_missiles.get_mut(&room_id) else {
             return Ok(Vec::new());
         };
+        let has_flight = missiles.guided.has_flight(owner, bullet_id);
         let Some(end) = missiles.guided.finish(owner, bullet_id) else {
             return Ok(Vec::new());
         };
@@ -16775,7 +16285,7 @@ impl IdentityCore {
         let damage_window = self.mode_matches.get(&room_id).is_none_or(|mode| {
             !mode.is_ended() && !mode.is_preparing_capture()
         });
-        let (outcomes, weapon, confirmed, observers) = {
+        let (outcomes, weapon, confirmed, observers, trial_launcher) = {
             let room = self
                 .rooms
                 .get_mut(room_id)
@@ -16794,9 +16304,24 @@ impl IdentityCore {
                 .infinite
                 .as_ref()
                 .is_some_and(|rules| rules.phase() == crate::arena_infinite::ArenaPhase::Running);
+            let trial_missile = room.match_type() == 800 && room.map_scene_id() == 130
+                && weapon == 1004060;
+            if trial_missile && self.native_physics_qa.is_some_and(|qa| qa.player == game.player) {
+                let (point, state) = match end {
+                    GuidedEnd::Collision(hit) => (hit.point, "collision"),
+                    GuidedEnd::ClientReported(point) => (point, "detonation_point"),
+                };
+                identity_native_physics_qa::trial_projectile(Some(weapon), point, state);
+                for guid in room.bots.guids() {
+                    if let Some(bot) = room.bots.actor(guid) {
+                        identity_native_physics_qa::trial_projectile(None, bot.snapshot().pos, "target");
+                    }
+                }
+            }
+            let trial_launcher = blast.as_ref().filter(|_| trial_missile).map(|b| b.launcher);
             let confirmed = blast.is_some() && matches!(end, GuidedEnd::Collision(_));
-            let outcomes = if let (Some(mut blast), GuidedEnd::Collision(hit), Some(geometry)) =
-                (blast, end, room.geometry.clone())
+            let outcomes = if let (Some(mut blast), Some(geometry)) =
+                (blast, room.geometry.clone())
                 && damage_window && !match_ended && actor_active
             {
                 // Damage action lookup uses the skill row, while the room's
@@ -16804,9 +16329,15 @@ impl IdentityCore {
                 if let Some(skill_type) = skill_type {
                     blast.weapon = skill_type;
                 }
-                identity_guided_missile::resolve_guided_blast(
-                    room, &blast, hit, &geometry, &self.config.combat, !rules_running,
-                )
+                if trial_missile && (has_flight || confirmed) {
+                    identity_guided_missile::trial_blast(room, blast, end, &geometry, &self.config.combat)
+                } else if let GuidedEnd::Collision(hit) = end {
+                    identity_guided_missile::resolve_guided_blast(
+                        room, &blast, hit, &geometry, &self.config.combat, !rules_running,
+                    )
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
             };
@@ -16814,7 +16345,7 @@ impl IdentityCore {
                 .filter(|(ticket, member)| **ticket != game.ticket && member.entered)
                 .map(|(ticket, _)| *ticket)
                 .collect::<Vec<_>>();
-            (outcomes, weapon, confirmed, observers)
+            (outcomes, weapon, confirmed, observers, trial_launcher)
         };
         for outcome in outcomes {
             let partial = self.room_hit_tick(
@@ -16836,6 +16367,11 @@ impl IdentityCore {
         } else {
             Vec::new()
         };
+        // Finish the pilot's skill while the camera still has its missile
+        // entity. Game1039 alone only removes the projectile.
+        if let Some(launcher) = trial_launcher {
+            owner_frames.insert(0, encoded_response(crate::arena::combat::block_message(352, launcher)));
+        }
         if !tick.frames.is_empty() || !tick.revivals.is_empty() {
             owner_frames.extend(self.apply_arena_tick(room_id, Some(game.ticket), tick)?);
         }
@@ -17134,6 +16670,26 @@ impl IdentityCore {
                 .map(|block| (block.id, block.block_type)),
             _ => None,
         };
+        let training_cast = control_block.filter(|(_, kind)| {
+            message_id == 3041 && identity_cluster_tracker::training_ultimate(room.match_type(), *kind)
+        });
+        if let Some((block, _)) = training_cast
+            && !room.cluster_showroom_energy.ready(game.ticket, block)
+        {
+            return Ok(vec![encoded_response(crate::arena_messages::skill_fail(block))]);
+        }
+        if message_id == 3041 && self.native_physics_qa.is_some_and(|qa| qa.player == game.player)
+            && let Some((_, kind)) = control_block
+        {
+            identity_native_physics_qa::skill_input(kind);
+            if matches!(kind, 1006010 | 2013010 | 3111010 | 3111020 | 3111030 | 3404010 | 3411020 | 3511020 | 3604010 | 3604020
+                | 5005010 | 5015011 | 5104010 | 5104011)
+                && let crate::arena::combat::CombatRequest::Skill { block_guid, extra_kwargs, .. } = &request
+                && let Some(block) = member.plan.plan.iter().find(|b| b.id == *block_guid)
+            {
+                identity_native_physics_qa::showroom_barrel(member, block, extra_kwargs);
+            }
+        }
         let weapon_state = match &request {
             crate::arena::combat::CombatRequest::WeaponState { block_guid, state }
                 if member.plan.plan.iter().any(|block| {
@@ -17659,6 +17215,17 @@ impl IdentityCore {
                 Instant::now(),
             ));
         }
+        if let Some((block, _)) = training_cast
+            && frames_contain_block(&result.owner, 1047, block)
+        {
+            let (owner, blocks) = room.cluster_showroom_energy.consume(game.ticket, block)
+                .ok_or(IdentityError::Protocol)?;
+            result.owner.push(identity_cluster_tracker::showroom_energy_frame(owner, 0.0));
+            let ready = crate::arena_messages::skill_ult_ready_state_sync(owner, &blocks, 0);
+            result.owner.push(ready.clone());
+            result.observers.push(ready);
+            self.ult_ready_gate.insert((room_id, owner), false);
+        }
         if let Some((block, launches, uses_energy, use_copy_energy, phase_duration)) = prepared_cluster
             && frames_contain_block(&result.owner, 1047, block)
         {
@@ -17686,12 +17253,7 @@ impl IdentityCore {
                 .ok_or(IdentityError::Protocol)?;
             // The client action ends separately from projectile flight and cooldown.
             state.start_timed_skill_phase(now + phase_duration);
-            for launch in launches {
-                let (projectile, frames) = launch.commit(now);
-                room.cluster_projectiles.push(projectile);
-                result.owner.extend(frames.iter().cloned());
-                result.observers.extend(frames);
-            }
+            identity_cluster_tracker::start_salvo(room, game.ticket, now, launches, &mut result);
         }
         if let Some(prepared) = prepared_nightingale.as_ref()
             && frames_contain_block(&result.owner, 1047, prepared.block_guid)
@@ -17819,6 +17381,17 @@ impl IdentityCore {
         } else {
             Vec::new()
         };
+        // A short cooldown can elapse between two room ticks. Record the
+        // accepted transition now so the next tick still emits Game379 once.
+        if let Some((block, _)) = control_block
+            && (frames_contain_block(&result.owner, 1047, block)
+                || frames_contain_block(&result.owner, 1044, block))
+            && room.members.get(&game.ticket)
+                .and_then(|member| member.skills.get(&block))
+                .is_some_and(|state| state.in_cooldown(Instant::now()))
+        {
+            self.weapon_cd_gate.insert((room_id, game.player.get() as u64, block), true);
+        }
         let buff_cancel = buff_request.as_ref().and_then(|request| {
             let crate::arena::combat::CombatRequest::Cancel { block_guid } = request else {
                 return None;
@@ -17881,8 +17454,17 @@ impl IdentityCore {
                 victim_deliveries.entry(ticket).or_default().extend(frames);
             }
         }
+        if let Some(room) = self.rooms.get(room_id) {
+            crate::arena::volley::sync_emitter_relations(room, game.player.get() as u64, &mut result.owner);
+        }
         for ticket in recipients {
-            self.deliver(ticket, result.observers.clone())?;
+            let mut frames = result.observers.clone();
+            if let Some(room) = self.rooms.get(room_id)
+                && let Some(member) = room.members.get(&ticket)
+            {
+                crate::arena::volley::sync_emitter_relations(room, member.player.id.get() as u64, &mut frames);
+            }
+            self.deliver(ticket, frames)?;
         }
         for (ticket, frames) in victim_deliveries {
             self.deliver(ticket, frames)?;
@@ -17915,6 +17497,10 @@ impl IdentityCore {
             for frame in frames {
                 result.owner.push(frame.clone());
                 self.broadcast_room(room_id, frame, Some(game.ticket))?;
+            }
+            // End the button press, not the persistent light state.
+            if let Some(crate::arena::combat::CombatRequest::Skill { block_guid, .. }) = buff_request.as_ref() {
+                result.owner.push(combat_block_frame(352, *block_guid));
             }
         }
         if let Some(prepared) = prepared_nightingale
@@ -18042,9 +17628,17 @@ impl IdentityCore {
         if !matches!(payload, [0] | [1]) {
             return Err(IdentityError::Protocol);
         }
+        let room_id = game.arena.ok_or(IdentityError::WrongPhase)?;
+        if self
+            .mode_matches
+            .get(&room_id)
+            .is_some_and(|mode| !mode.weapons_allowed())
+        {
+            return Ok(Vec::new());
+        }
         let room = self
             .rooms
-            .get(game.arena.ok_or(IdentityError::WrongPhase)?)
+            .get(room_id)
             .ok_or(IdentityError::WrongPhase)?;
         if !room.members[&game.ticket].entered {
             return Err(IdentityError::WrongPhase);
@@ -18237,7 +17831,7 @@ impl IdentityCore {
                 });
             output.push(encoded_response(
                 crate::trial_messages::encode_item_sync_bag(
-                    &self.private_editor_bag_for(game_type),
+                    &self.private_editor_bag_for(game_type, game.ticket),
                 ),
             ));
             output.push(encoded_response(
@@ -18251,12 +17845,17 @@ impl IdentityCore {
     fn private_editor_bag_for(
         &self,
         game_type: Option<&str>,
+        ticket: crate::arena::MemberId,
     ) -> Vec<crate::trial_messages::ItemAmount> {
+        let rotary_capable = self.rotary_enabled()
+            && self.rotary_capabilities.get(&ticket)
+                == Some(&crate::arena::rotary::ROTARY_PROTOCOL);
         self.catalog
             .items()
             .iter()
             .filter(|item| {
                 item.kind == crate::catalog::ItemKind::Module
+                    && (rotary_capable || !matches!(item.type_id, 61001..=61003))
                     && crate::players::module_visible_in_game_type(item.type_id, game_type)
             })
             .map(|item| crate::trial_messages::ItemAmount {
@@ -18315,7 +17914,7 @@ impl IdentityCore {
                 300 | 301 => Some("train"),
                 _ => None,
             };
-            (member.plan.clone(), self.private_editor_bag_for(game_type))
+            (member.plan.clone(), self.private_editor_bag_for(game_type, game.ticket))
         } else {
             return Err(IdentityError::WrongPhase);
         };
@@ -18812,6 +18411,7 @@ impl IdentityCore {
                     .map_err(|_| IdentityError::Protocol)?;
                 member.skills.clear();
                 member.barrels.clear();
+                member.shields.clear();
                 member.participation = crate::arena::Participation::Combat;
                 member.capture_selection_deadline = None;
                 member.capture_selection_preparing = false;
@@ -18822,6 +18422,9 @@ impl IdentityCore {
                     &self.config.combat,
                 )
                 .map_err(|_| IdentityError::Protocol)?;
+                member.snapshot.pos = identity_repair::skywalker_spawn(
+                    member.snapshot.pos, &member.plan, &self.config.combat, room.geometry.as_deref(),
+                );
                 selected.push((*ticket, guid, body, member.snapshot));
             }
         }
@@ -19024,6 +18627,23 @@ impl IdentityCore {
             (self.stored_plan(game.player, index)?, !party_test)
         };
         let stored = self.config.combat.with_default_skill_plan(&stored);
+        if game.arena.is_some()
+            && !self.rotary_enabled()
+            && identity_rotary::has_static_rotary(&stored)
+        {
+            return Ok(vec![identity_rotary::rotary_error(
+                identity_rotary::ROTARY_DISABLED_MESSAGE,
+            )?]);
+        }
+        if let Some(room_id) = game.arena
+            && !self.rotary_room_compatible(
+                room_id,
+                game.ticket,
+                Some(identity_rotary::has_static_rotary(&stored)),
+            )?
+        {
+            return Ok(vec![identity_rotary::rotary_error("房间成员的转轴能力不兼容")?]);
+        }
         let pk_selection = if let Some(room) = game.arena.and_then(|id| self.rooms.get(id))
             && room.match_type() == 1201
         {
@@ -19096,6 +18716,11 @@ impl IdentityCore {
                     .initial_health(mode, &scene_plan)
                     .map_err(|_| IdentityError::Protocol)?;
                 member.plan = scene_plan;
+                if first_infinite_selection {
+                    member.snapshot.pos = identity_repair::skywalker_spawn(
+                        member.snapshot.pos, &member.plan, &self.config.combat, room.geometry.as_deref(),
+                    );
+                }
                 if let Some((position, rotation)) = pk_pose {
                     member.snapshot.pos = position;
                     member.snapshot.rotation = rotation;
@@ -19113,6 +18738,7 @@ impl IdentityCore {
                 member.health = health;
                 member.skills.clear();
                 member.barrels.clear();
+                member.shields.clear();
                 if matches!(message_id, 4673 | 4675) {
                     member.participation = crate::arena::Participation::Combat;
                 }
@@ -19185,6 +18811,20 @@ impl IdentityCore {
     ) -> Result<Vec<ClearFrame>, IdentityError> {
         let (mut plan, close_panel) = crate::blueprint_codec::decode_save_tank(payload)
             .map_err(|_| IdentityError::Protocol)?;
+        if game.arena.is_some() && !self.rotary_enabled() && identity_rotary::has_rotary(&plan) {
+            return Ok(vec![identity_rotary::rotary_error(
+                identity_rotary::ROTARY_DISABLED_MESSAGE,
+            )?]);
+        }
+        if let Some(room_id) = game.arena
+            && !self.rotary_room_compatible(
+                room_id,
+                game.ticket,
+                Some(identity_rotary::has_rotary(&plan)),
+            )?
+        {
+            return Ok(vec![identity_rotary::rotary_error("房间成员的转轴能力不兼容")?]);
+        }
         if game.arena.and_then(|id| self.rooms.get(id)).is_some_and(|room| {
             room.match_type() == 1201 && room.pk_1201_combat_started
         }) {
@@ -19332,8 +18972,7 @@ impl IdentityCore {
             }
             member.plan.id
         };
-        // The refit only corrects posture: the new blueprint replaces the scene
-        // body in place, keeping the pose and momentum the client reported.
+        // Keep momentum and horizontal position when changing the support height.
         let (mut messages, recipients) = self.refit_member_plan(
             room_id,
             game.ticket,
@@ -19384,8 +19023,7 @@ impl IdentityCore {
         ])
     }
 
-    /// Game4631 is accepted while a trial is active; the client owns the
-    /// countdown, so this only records that the stage started.
+    /// Game4631 starts the client's preparation countdown.
     fn game_stage_start(
         &mut self,
         game: &mut GameSession,
@@ -19396,7 +19034,7 @@ impl IdentityCore {
         }
         let trial = game.trial.as_mut().ok_or(IdentityError::Protocol)?;
         trial.start().map_err(|_| IdentityError::Protocol)?;
-        if matches!(trial.stage(), crate::trial::FIRST_STAGE_ID | crate::trial::DELETE_STAGE_ID | crate::trial::LEAP_STAGE_ID | crate::trial::JET_STAGE_ID | crate::trial::WAVE_STAGE_ID | crate::trial::MELEE_STAGE_ID | crate::trial::EMP_STAGE_ID | crate::trial::SHIELD_STAGE_ID | crate::trial::BUILDER_STAGE_ID)
+        if trial.uses_combat_room()
             && game.arena.is_none()
         {
             let player = self.store.load(game.player).map_err(IdentityError::Store)?;
@@ -19431,6 +19069,16 @@ impl IdentityCore {
         if start_melee {
             let (guid, frames) = self.spawn_melee_stage_npc(game, 66)?;
             game.trial.as_mut().ok_or(IdentityError::Protocol)?.set_melee_stage_npc(guid);
+            return Ok(frames.into_iter().map(encoded_response).collect());
+        }
+        let start_kill = game.trial.as_ref().is_some_and(|trial| {
+            trial.kill_stage_needs_spawn()
+        });
+        if start_kill {
+            let (guid, frames) = self.spawn_current_stage_kill_target(game)?;
+            let trial = game.trial.as_mut().ok_or(IdentityError::Protocol)?;
+            trial.set_kill_stage_target(guid);
+            trial.start_combat_clock(unix_millis()?);
             return Ok(frames.into_iter().map(encoded_response).collect());
         }
         Ok(game.trial.as_mut().ok_or(IdentityError::Protocol)?

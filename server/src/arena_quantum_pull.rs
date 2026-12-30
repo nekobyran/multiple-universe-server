@@ -41,13 +41,6 @@ fn targetable(room: &ArenaRoom, owner: u64, target: u64, robot: bool, now: Insta
     {
         return false;
     }
-    if room.is_creative()
-        && !room
-            .creative_duels
-            .contains(&(owner.min(target), owner.max(target)))
-    {
-        return false;
-    }
     let source_team = room.combat_teams.get(&owner).copied();
     let target_team = room.combat_teams.get(&target).copied().or_else(|| {
         robot

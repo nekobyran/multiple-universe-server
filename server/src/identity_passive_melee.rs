@@ -1,4 +1,5 @@
-//! Runs passive contact once for a member's coalesced room pose.
+//! Runs passive contact for member poses, periodic stationary rechecks and
+//! moving or stationary robot attackers.
 
 use std::time::Instant;
 
@@ -21,6 +22,87 @@ impl PendingPhysics {
 }
 
 impl IdentityCore {
+    /// Recheck stationary passive-melee contacts outside the stage-specific
+    /// task path. A held trigger or a stopped hull produces no new pose, but a
+    /// spike block still owns contact damage at its recovered cadence.
+    pub(super) fn tick_general_passive_melee(&mut self, now: Instant) -> Result<(), IdentityError> {
+        let mut contacts = Vec::new();
+        let mut bot_contacts = Vec::new();
+        for room_id in self.rooms.ids() {
+            let Some(room) = self.rooms.get(room_id) else {
+                continue;
+            };
+            let melee_stage = room.match_type() == 800
+                && matches!(room.map_scene_id(), 111 | 122);
+            if melee_stage {
+                // `tick_active_melee_trials` preserves the stage task and
+                // finish handling for these two scenes.
+                continue;
+            }
+            for (&ticket, member) in &room.members {
+                if !member.entered
+                    || member.dismantled
+                    || member.participation != Participation::Combat
+                    || !member
+                        .plan
+                        .plan
+                        .iter()
+                        .any(|block| passive_melee::supported(block.block_type, false))
+                {
+                    continue;
+                }
+                let snapshot = member.snapshot;
+                contacts.push((
+                    room_id,
+                    ticket,
+                    PendingPhysics {
+                        before: snapshot,
+                        after: snapshot,
+                    },
+                ));
+            }
+            for guid in room.bots.guids() {
+                let Some(actor) = room.bots.actor(guid) else {
+                    continue;
+                };
+                if !actor.is_alive()
+                    || !actor
+                        .blueprint()
+                        .plan
+                        .iter()
+                        .any(|block| passive_melee::supported(block.block_type, false))
+                {
+                    continue;
+                }
+                bot_contacts.push((room_id, guid, actor.snapshot()));
+            }
+        }
+        for (room_id, ticket, movement) in contacts {
+            self.settle_passive_melee(room_id, ticket, movement, now)?;
+        }
+        for (room_id, guid, snapshot) in bot_contacts {
+            let Some(hit) = self.rooms.get_mut(room_id).and_then(|room| {
+                passive_melee::settle_accepted_move(
+                    room,
+                    guid,
+                    snapshot,
+                    &self.config.combat,
+                    now,
+                )
+            }) else {
+                continue;
+            };
+            let tick = self.room_hit_tick(
+                room_id,
+                hit.outcome,
+                DamageSource::shot_by(hit.attacker, hit.weapon_type),
+                unix_millis()? as f64 / 1000.0,
+            )?;
+            self.apply_arena_tick(room_id, None, tick)?;
+        }
+        Ok(())
+    }
+
     // A stopped car can stay in contact without sending another pose. Recheck
     // the last accepted pair of transforms against the current live cells.
     // The equipped skill owns the interval between damage events.
@@ -35,7 +117,8 @@ impl IdentityCore {
                     || game.leaving_arena
                     || game.disconnected_at.is_some()
                     || trial.editor_open()
-                    || trial.melee_stage_task().is_none()
+                    || (trial.melee_stage_task().is_none()
+                        && !(trial.stage() == 1130 && trial.kill_stage_target().is_some()))
                 {
                     return None;
                 }

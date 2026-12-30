@@ -42,6 +42,12 @@ impl CombatCatalog {
             if is_core(block.block_type) {
                 continue;
             }
+            // AI-only venture mortars lack the player's skill component.
+            if garage == 16 && control != EquipmentControl::AutonomousRobot
+                && self.fight_data(garage, block.block_type).is_some_and(|row| row.weapon_id.is_none())
+            {
+                continue;
+            }
             let Some(weapon_id) = self.weapon_type_id(garage, block.block_type, control) else {
                 continue;
             };

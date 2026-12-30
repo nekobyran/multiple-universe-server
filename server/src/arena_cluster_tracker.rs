@@ -1,15 +1,35 @@
 //! Reconstructed 3104020 target-guided emitters.
 //!
-//! No original launch or hit trace is available. The private rule creates one
-//! emitter per admitted target, flies at 100 units/s and turns at PI rad/s.
-//! These are not claims about native projectile count, speed or steering.
-//! The static lock limit is ten targets, not evidence of ten projectiles.
+//! The component inherits `component_weapon._bullet_shoot`. The recovered
+//! `emit_3104020` row supplies `force=40` and `max_distance=50000`, which the
+//! base class scales to 400 scene units/s and 500,000 scene units. The static
+//! lock limit is ten targets, not evidence of ten projectiles. A published
+//! original-game measurement counts 24 projectiles when the normal weapon
+//! fires at one target, so one normal salvo creates 24 independent emitters.
+//! Player guide evidence says locking more enemies spreads that same volley
+//! across them, so the salvo divides the 24 projectiles as evenly as possible
+//! over the locked targets. The shop `3104021` and PK `3104022` skill rows have
+//! the same `skill_cluster_bomb` type, interval, cooldown, range, charge time
+//! and emitter graph as the base `3104020`, differing only in `lock_task`, so
+//! all three use the same allocation. The exact remainder order still lacks a
+//! direct original sample. The retained reference also advances the native
+//! muzzle index with the shot number; the server alternates across synced
+//! barrels whose direction points toward the selected target. The emit row
+//! carries the exact `drag_coefficient`, `thrust`, `max_steering_v`, `mass`
+//! and `up_force` fields consumed by the recovered generic
+//! `xgame/system/bullet_steering.nxs` tick. The server applies that recovered
+//! force/impulse formula to the hive. The client script's direct binding to
+//! hive is not proven, so this is an evidence-based inference rather than a
+//! recorded hive trajectory.
 //!
-//! The table gives a sphere of size 5, a 10 s emitter life, a 50,000-unit
-//! range, and a 100-unit *detached-block* impulse. Its effect_time is zero
-//! but its native boundary semantics are unknown. This implementation chooses
-//! the effect-contact branch on a real contact. There is no inferred HP,
-//! shield damage, explosion, carrier, split, or vehicle force.
+//! The table gives a sphere of size 5, a 10 s emitter life, and a 100-unit
+//! *detached-block* impulse. Its effect_time is zero but its native boundary
+//! semantics are unknown. This implementation chooses the effect-contact
+//! branch on a real contact. The static rows contain no HP or shield column;
+//! the room wrapper settles the separately measured 40-point contact on any
+//! hull block and, through the recovered emitter envelope, on other nearby
+//! enemy hull blocks. Shield, building, split and vehicle force remain outside
+//! this module's recovered data.
 //!
 //! Collision uses the project's existing Parry-backed shape casts, as used
 //! by the EMP projectile. Parry is Apache-2.0:
@@ -19,34 +39,117 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use parry3d_f64::math::{Pose, Rotation, Vector};
+use parry3d_f64::math::{Pose, Vector};
 use parry3d_f64::query::{ShapeCastOptions, ShapeCastStatus, cast_shapes};
-use parry3d_f64::shape::{Ball, Cuboid, Shape};
+use parry3d_f64::shape::{Ball, Shape};
 
 use crate::arena::combat::{
-    CombatCatalog, CombatRequest, EquipmentControl,
+    CombatCatalog, CombatRequest, EmitterProfile, EquipmentControl,
     bomb_plane_flight::{alive, hostile, known_step},
     skill_emitter::SkillEmitter,
 };
 use crate::arena::{ArenaRoom, MemberId, Participation};
 use crate::arena_geometry::ArenaGeometry;
 use crate::arena_skills::{PlacedKind, PlacedSkills};
-use crate::munitions::{
-    Bounds, MunitionEngine, MunitionError, MunitionEvent, MunitionId, MunitionKind, MunitionOrigin,
-    MunitionSpec, OutOfRange, SceneSweep, SweepHit, SweepTarget, Vec3,
-};
-use crate::munitions_scene::TankColliders;
+use crate::munitions::{Bounds, OutOfRange, SceneSweep, SweepHit, SweepTarget, Vec3};
+use crate::arena::volley::{munition_tanks, projectile_scene::{ModuleBox, module_boxes}};
 
 pub(crate) const WEAPON_TYPE: u32 = 3_104_020;
 pub(crate) const SHOWROOM_TYPE: u32 = 3_104_021;
 pub(crate) const VARIANT_SKILL: u32 = 3_104_022;
 pub(crate) const TARGET_LIMIT: usize = 10;
-pub(crate) const LOCK_RANGE: f32 = 1_000.0;
+pub(crate) const LOCK_RANGE: f32 = crate::arena::combat::LONG_LOCK_RANGE;
 pub(crate) const MIN_LOCK_TIME: Duration = Duration::from_millis(2_500);
 pub(crate) const PROJECTILE_RADIUS: f32 = 5.0;
-pub(crate) const PRIVATE_SPEED: f32 = 100.0;
-pub(crate) const PRIVATE_TURN_RATE: f32 = std::f32::consts::PI;
+
 pub(crate) const LIFETIME: Duration = Duration::from_secs(10);
+/// `xgame/system/bullet_steering.nxs` runs its force and steering impulse
+/// every `TICK_INTERVAL = 0.025` seconds.
+const NATIVE_STEERING_STEP: f64 = 0.025;
+const NATIVE_SCENE_SCALE: f32 = 10.0;
+/// A published original-game measurement `BV1jQHverEHM` counts 24 projectiles
+/// and concludes that a completed salvo deals 960 to a 1000-HP core, or 40 per
+/// projectile. The uploader separately stresses that hive mainly damages
+/// through splash, so this is not proof that only direct contacts count.
+/// Module, shield and building values remain unrecovered.
+pub(crate) const MEASURED_CORE_DAMAGE: u16 = 40;
+/// Measured in `BV1jQHverEHM`: one normal hive cast at one target releases 24
+/// independently counted projectiles. The same source establishes total core
+/// damage 960, consistent with 24 contacts at 40 each.
+pub(crate) const RECOVERED_SINGLE_TARGET_PROJECTILES: usize = 24;
+
+/// Native `bullet_steering.tick` inputs recovered from `emit_3104020`.
+///
+/// The action's `mass` is the inverse mass used by the native collider. The
+/// script converts scene velocity to internal velocity with
+/// `1 / TANK_LEN_SCALE`, applies
+/// `(damping + thrust + lift) * TANK_LEN_SCALE` as a force, and applies
+/// `steering_v * TANK_LEN_SCALE / mass` as an impulse. Keeping the action's
+/// inverse mass here reproduces that exact unit conversion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ClusterDynamics {
+    pub(crate) forward_speed: f32,
+    pub(crate) up_speed: f32,
+    pub(crate) thrust: f32,
+    pub(crate) drag: f32,
+    pub(crate) inverse_mass: f32,
+    pub(crate) max_steering_v: f32,
+    pub(crate) gravity: f32,
+    pub(crate) lift_coefficient: f32,
+    /// `emit.geom.size` maximum, the emitter envelope used by the contact
+    /// `overlap_3104020` action. No distance-falloff field exists on the row.
+    pub(crate) blast_radius: f32,
+}
+
+impl ClusterDynamics {
+    pub(crate) fn from_profile(profile: EmitterProfile) -> Option<Self> {
+        let forward_speed = profile.force?.max(0.0) * NATIVE_SCENE_SCALE;
+        let thrust = profile.thrust?;
+        let drag = profile.drag?;
+        let inverse_mass = profile.mass?;
+        let max_steering_v = profile.max_steering_v?;
+        let blast_radius = profile.blast_radius?;
+        (forward_speed > 0.0
+            && thrust > 0.0
+            && drag > 0.0
+            && inverse_mass > 0.0
+            && max_steering_v > 0.0
+            && blast_radius > 0.0)
+            .then_some(Self {
+                forward_speed,
+                up_speed: profile.up_force.unwrap_or(0.0) * NATIVE_SCENE_SCALE,
+                thrust,
+                drag,
+                inverse_mass,
+                max_steering_v,
+                gravity: profile.gravity.unwrap_or(0.0) * NATIVE_SCENE_SCALE,
+                lift_coefficient: profile.lift_coefficient.unwrap_or(0.0),
+                blast_radius,
+            })
+    }
+
+    fn mass(self) -> f32 {
+        1.0 / self.inverse_mass
+    }
+}
+
+/// The three-target footage shows four pairs approaching each target.
+/// Rotate pairs for even splits. Keep the reference's per-shot remainder
+/// distribution when whole pairs would unbalance the targets.
+fn salvo_plan(kind: ClusterKind, targets: usize) -> Vec<usize> {
+    if targets == 0 {
+        return Vec::new();
+    }
+    if kind == ClusterKind::Unsupported {
+        return (0..targets).collect();
+    }
+    let total = RECOVERED_SINGLE_TARGET_PROJECTILES;
+    if targets > total {
+        return (0..targets).collect();
+    }
+    let group = if total % (2 * targets) == 0 { 2 } else { 1 };
+    (0..total).map(|shot| (shot / group) % targets).collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClusterKind {
@@ -80,13 +183,6 @@ pub(crate) enum ClusterError {
     SceneUnavailable,
     CollisionQuery,
     InvalidTargetPose,
-    Munition(MunitionError),
-}
-
-impl From<MunitionError> for ClusterError {
-    fn from(value: MunitionError) -> Self {
-        Self::Munition(value)
-    }
 }
 
 pub(crate) fn selected_targets(extra: &serde_json::Value) -> Result<Vec<u64>, ClusterError> {
@@ -282,6 +378,7 @@ where
         let mut valid_pose = false;
         let mut inside_scene = false;
         let mut within_range = false;
+        let mut usable_barrels = Vec::new();
         let mut best: Option<(usize, f32)> = None;
         for &index in &indices {
             let Some((position, direction)) = SkillEmitter::barrel_pose(member, block, index) else {
@@ -307,6 +404,9 @@ where
             }
             let distance = distance_sq.sqrt();
             let alignment = (0..3).map(|i| direction[i] * delta[i] / distance).sum::<f32>();
+            if alignment > 0.0 {
+                usable_barrels.push(index);
+            }
             if best.is_none_or(|(_, score)| alignment > score) {
                 best = Some((index, alignment));
             }
@@ -322,7 +422,7 @@ where
                 ClusterError::Obstructed(target)
             });
         };
-        selected_targets.push((target, selected));
+        selected_targets.push((target, selected, usable_barrels));
     }
     let team = u32::from(room.combat_teams.get(&owner).copied().unwrap_or(0));
     let action = if matches!(kind, ClusterKind::Showroom | ClusterKind::ModeVariant) {
@@ -333,14 +433,31 @@ where
     } else {
         catalog.emitter_action_id_for(&weapon.config).ok_or(ClusterError::Unsupported)?
     };
-    let mut launches = Vec::with_capacity(selected_targets.len());
-    for (target, selected) in selected_targets {
-        let launch = SkillEmitter::prepare_from_barrel(
-            catalog, member, block, &weapon, request, (action, PRIVATE_SPEED), selected,
+    let dynamics = catalog
+        .emitter_profile_for_action(action)
+        .and_then(ClusterDynamics::from_profile)
+        .ok_or(ClusterError::Unsupported)?;
+    let plan = salvo_plan(kind, selected_targets.len());
+    let mut launches = Vec::with_capacity(plan.len());
+    for (shot, target_index) in plan.into_iter().enumerate() {
+        let (target, selected, usable_barrels) = &selected_targets[target_index];
+        let index = if usable_barrels.is_empty() {
+            *selected
+        } else {
+            usable_barrels[shot % usable_barrels.len()]
+        };
+        let (_, direction) =
+            SkillEmitter::barrel_pose(member, block, index).ok_or(ClusterError::InvalidBarrel)?;
+        let velocity = std::array::from_fn(|axis| {
+            direction[axis] * dynamics.forward_speed
+                + if axis == 1 { dynamics.up_speed } else { 0.0 }
+        });
+        let launch = SkillEmitter::prepare_from_barrel_with_velocity(
+            catalog, member, block, &weapon, request, action, index, velocity,
         );
         let (emitter, frames) = launch.ok_or(ClusterError::InvalidBarrel)?;
         launches.push(ClusterLaunch {
-            flight: ClusterFlight::new_admitted(emitter, team, target)?,
+            flight: ClusterFlight::new_admitted(emitter, team, *target, dynamics)?,
             frames,
         });
     }
@@ -364,11 +481,26 @@ impl From<ClusterSceneIssue> for ClusterError {
     }
 }
 
+/// Shared by simultaneous projectiles until a module breaks or the tick ends.
+pub(crate) struct ClusterHulls {
+    modules: Vec<ModuleBox>,
+    invalid: Vec<u64>,
+}
+
+impl ClusterHulls {
+    pub(crate) fn new(room: &ArenaRoom) -> Self {
+        let tanks = munition_tanks(room);
+        let invalid = tanks.iter().filter(|tank| !tank.rotation.iter().all(|v| v.is_finite()))
+            .map(|tank| tank.player).collect();
+        Self { modules: module_boxes(room, &tanks), invalid }
+    }
+}
+
 /// First contact against current map, known builder geometry and tank blocks.
 /// This shape sweep excludes the launcher's own vehicle.
 pub(crate) struct ClusterScene<'a> {
     geometry: &'a ArenaGeometry,
-    tanks: &'a [TankColliders],
+    hulls: &'a ClusterHulls,
     owner: u64,
     builders: Vec<(Pose, &'static dyn Shape)>,
     issue: Cell<Option<ClusterSceneIssue>>,
@@ -378,7 +510,7 @@ impl<'a> ClusterScene<'a> {
     pub(crate) fn new(
         room: &ArenaRoom,
         geometry: &'a ArenaGeometry,
-        tanks: &'a [TankColliders],
+        hulls: &'a ClusterHulls,
         owner: u64,
         placements: Option<&PlacedSkills>,
     ) -> Self {
@@ -403,7 +535,7 @@ impl<'a> ClusterScene<'a> {
             .collect();
         Self {
             geometry,
-            tanks,
+            hulls,
             owner,
             builders,
             issue: Cell::new(None),
@@ -441,8 +573,7 @@ pub(crate) struct ClusterTick {
 pub(crate) struct ClusterFlight {
     pub(crate) emitter: SkillEmitter,
     pub(crate) selected_target: u64,
-    engine: MunitionEngine,
-    id: MunitionId,
+    dynamics: ClusterDynamics,
     position: Vec3,
     velocity: Vec3,
     carry: f64,
@@ -565,39 +696,25 @@ impl SceneSweep for ClusterScene<'_> {
                 }
             }
         }
-        for tank in self.tanks.iter().filter(|tank| tank.player != self.owner) {
-            let [x, y, z, w] = tank.rotation.map(f64::from);
-            let norm = (x * x + y * y + z * z + w * w).sqrt();
-            if !norm.is_finite() {
-                self.issue.set(Some(ClusterSceneIssue::InvalidTargetPose));
-                return None;
+        if self.hulls.invalid.iter().any(|&id| id != self.owner) {
+            self.issue.set(Some(ClusterSceneIssue::InvalidTargetPose));
+            return None;
+        }
+        let half_step = velocity * (0.5 * f64::from(allowed));
+        let mid = projectile.translation + half_step;
+        for part in &self.hulls.modules {
+            let span = (part.pose.translation - mid).abs() - half_step.abs();
+            if part.target.player == self.owner || span.max_element() > part.bound + ball.radius {
+                continue;
             }
-            let rotation = if norm <= f64::from(f32::EPSILON) {
-                Rotation::IDENTITY
-            } else {
-                Rotation::from_xyzw(x / norm, y / norm, z / norm, w / norm)
-            };
-            for block in &tank.blocks {
-                let [x, y, z] = block.center.map(f64::from);
-                let [hx, hy, hz] = block.half_extents.map(f64::from);
-                let pose = Pose::from_parts(Vector::new(x, y, z), rotation);
-                let shape = Cuboid::new(Vector::new(hx, hy, hz));
-                match cast_ball(&pose, &shape, &projectile, velocity, &ball, allowed) {
-                    Ok(Some(at)) if best.as_ref().is_none_or(|(old, _)| at < *old) => {
-                        best = Some((
-                            at,
-                            Some(SweepTarget {
-                                player: tank.player,
-                                team: tank.team,
-                                block: block.block,
-                            }),
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(issue) => {
-                        self.issue.set(Some(issue));
-                        return None;
-                    }
+            match cast_ball(&part.pose, &part.shape, &projectile, velocity, &ball, allowed) {
+                Ok(Some(at)) if best.as_ref().is_none_or(|(old, _)| at < *old) => {
+                    best = Some((at, Some(part.target)));
+                }
+                Ok(_) => {}
+                Err(issue) => {
+                    self.issue.set(Some(issue));
+                    return None;
                 }
             }
         }
@@ -627,6 +744,27 @@ fn clip_to_bounds(bounds: Bounds, from: Vec3, to: Vec3) -> Vec3 {
     std::array::from_fn(|i| from[i] + (to[i] - from[i]) * fraction.clamp(0.0, 1.0))
 }
 
+fn vec_add(left: Vec3, right: Vec3) -> Vec3 {
+    std::array::from_fn(|axis| left[axis] + right[axis])
+}
+
+fn vec_sub(left: Vec3, right: Vec3) -> Vec3 {
+    std::array::from_fn(|axis| left[axis] - right[axis])
+}
+
+fn vec_scale(value: Vec3, factor: f32) -> Vec3 {
+    value.map(|component| component * factor)
+}
+
+fn vec_length(value: Vec3) -> f32 {
+    value.iter().map(|component| component * component).sum::<f32>().sqrt()
+}
+
+fn vec_normalized(value: Vec3) -> Option<Vec3> {
+    let length = vec_length(value);
+    (length.is_finite() && length > f32::EPSILON).then(|| value.map(|component| component / length))
+}
+
 struct FlightScene<'a> {
     scene: &'a dyn SceneSweep,
     bounds: Bounds,
@@ -650,37 +788,18 @@ impl SceneSweep for FlightScene<'_> {
 }
 
 impl ClusterFlight {
-    fn new_admitted(emitter: SkillEmitter, team: u32, target: u64) -> Result<Self, ClusterError> {
-        let mut engine = MunitionEngine::new(crate::arena::BOT_TICK_SECONDS)?;
-        let spec = MunitionSpec {
-            kind: MunitionKind::Missile,
-            speed: PRIVATE_SPEED,
-            turn_rate: PRIVATE_TURN_RATE,
-            max_range: 50_000.0,
-            friendly_fire: true,
-            // Lifetime is clamped separately to avoid a late terminal step.
-            ..MunitionSpec::NONE
-        };
-        let origin = MunitionOrigin {
-            owner: emitter.owner,
-            team,
-            weapon: u64::from(emitter.weapon_type),
-            block: emitter.block,
-        };
-        let (id, _) = engine.fire(
-            origin,
-            spec,
-            emitter.pose.pos,
-            emitter.direction,
-            Some(target),
-        )?;
+    fn new_admitted(
+        emitter: SkillEmitter,
+        _team: u32,
+        target: u64,
+        dynamics: ClusterDynamics,
+    ) -> Result<Self, ClusterError> {
         let position = emitter.pose.pos;
-        let velocity = emitter.direction.map(|v| v * PRIVATE_SPEED);
+        let velocity = emitter.pose.velocity;
         Ok(Self {
             emitter,
             selected_target: target,
-            engine,
-            id,
+            dynamics,
             position,
             velocity,
             carry: 0.0,
@@ -688,6 +807,32 @@ impl ClusterFlight {
             tracking: true,
             finished: false,
         })
+    }
+
+    pub(crate) fn move_muzzle(
+        &mut self,
+        original: crate::client_gameplay::ClientSnapshot,
+        current: crate::client_gameplay::ClientSnapshot,
+    ) {
+        use crate::arena::volley::{local_world_position, player_emitter_rotation, quaternion_rotate};
+        let [x, y, z, w] = original.rotation;
+        let inverse = [-x, -y, -z, w];
+        let offset = std::array::from_fn(|i| self.position[i] - original.pos[i]);
+        self.position = local_world_position(current, quaternion_rotate(inverse, offset));
+        let direction = quaternion_rotate(
+            current.rotation, quaternion_rotate(inverse, self.emitter.direction),
+        );
+        self.velocity = direction.map(|v| v * self.dynamics.forward_speed);
+        self.velocity[1] += self.dynamics.up_speed;
+        self.emitter.direction = direction;
+        self.emitter.pose.frame_cnt = current.frame_cnt;
+        self.emitter.pose.pos = self.position;
+        self.emitter.pose.rotation = player_emitter_rotation(direction);
+        self.emitter.pose.velocity = self.velocity;
+    }
+
+    pub(crate) fn blast_radius(&self) -> f32 {
+        self.dynamics.blast_radius
     }
 
     /// The caller supplies elapsed room time, fresh colliders and current
@@ -726,7 +871,7 @@ impl ClusterFlight {
     ) -> ClusterTick {
         let mut end = None;
         self.carry += elapsed.as_secs_f64();
-        let step = 1.0 / f64::from(crate::arena::SCENE_PHYSICS_HZ);
+        let step = NATIVE_STEERING_STEP;
         while !self.finished && self.carry + 1e-9 >= step {
             self.carry -= step;
             let Some(bounds) = scene
@@ -740,79 +885,99 @@ impl ClusterFlight {
                 break;
             };
             let target_pos = if self.tracking {
-                get_target().filter(|position| {
-                    bounds.contains(*position)
-                        && scene.sweep(self.position, *position).is_none_or(|hit| {
-                            hit.target
-                                .is_some_and(|hit| hit.player == self.selected_target)
-                        })
-                })
+                get_target().filter(|position| bounds.contains(*position))
             } else {
                 None
             };
-            if target_pos.is_none() {
+            let Some(target_pos) = target_pos else {
                 self.tracking = false;
-            }
+                // `bullet_steering.tick` emits `bullet_explode` and destroys
+                // the entity when its target entity is no longer available.
+                end = Some(ClusterEnd::Contact {
+                    position: self.position,
+                    normal: [0.0, 1.0, 0.0],
+                    target: None,
+                });
+                break;
+            };
             let query = FlightScene {
                 scene,
                 bounds,
                 target: self.selected_target,
-                target_position: target_pos,
+                target_position: Some(target_pos),
             };
+
+            // `xgame/system/bullet_steering.nxs::tick` works in internal
+            // velocity units (`scene / TANK_LEN_SCALE`). The action `mass`
+            // is the inverse collider mass, so `mass = 1 / inverse_mass`.
+            let mass = self.dynamics.mass();
+            let mut internal = self.velocity.map(|value| value / NATIVE_SCENE_SCALE);
+            let speed = vec_length(internal);
+            let heading = vec_normalized(internal).unwrap_or(self.emitter.direction);
+            let damping = vec_scale(heading, -speed * self.dynamics.drag);
+            let thrust = vec_scale(heading, self.dynamics.thrust);
+            let lift_len = (speed * speed * self.dynamics.lift_coefficient)
+                .min(self.dynamics.gravity * mass)
+                .max(0.0);
+            let lift = [0.0, lift_len, 0.0];
+            let force = vec_add(vec_add(damping, thrust), lift);
+            let acceleration = vec_scale(force, NATIVE_SCENE_SCALE / mass);
+            internal = vec_add(internal, vec_scale(acceleration, step as f32));
+
+            let to_target = vec_sub(target_pos, self.position);
+            let distance = vec_length(to_target);
+            let target_direction = vec_normalized(to_target).unwrap_or(heading);
+            let max_velocity = vec_scale(
+                target_direction,
+                self.dynamics.thrust / self.dynamics.drag,
+            );
+            let mut steering = vec_scale(
+                vec_sub(max_velocity, internal),
+                1.0 / (distance / 30.0).max(1.0),
+            );
+            let steering_len = vec_length(steering);
+            if steering_len > self.dynamics.max_steering_v {
+                steering = vec_scale(
+                    steering,
+                    self.dynamics.max_steering_v / steering_len,
+                );
+            }
+            let impulse = vec_scale(steering, NATIVE_SCENE_SCALE / mass);
+            internal = vec_add(internal, vec_scale(impulse, 1.0 / mass));
+            self.velocity = vec_scale(internal, NATIVE_SCENE_SCALE);
+
             let start = self.position;
-            for event in self.engine.step(&query) {
-                end = match event {
-                    MunitionEvent::Collision {
-                        point,
-                        normal,
-                        target,
-                        ..
-                    } => {
-                        self.position = point;
-                        let delta: Vec3 = std::array::from_fn(|i| point[i] - start[i]);
-                        let norm = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
-                        if norm > f32::EPSILON && norm.is_finite() {
-                            self.emitter.direction = delta.map(|v| v / norm);
-                        }
-                        Some(ClusterEnd::Contact {
-                            position: point,
-                            normal,
-                            target,
-                        })
-                    }
-                    MunitionEvent::OutOfRange { point, reason, .. } => {
-                        self.position = clip_to_bounds(bounds, start, point);
-                        Some(ClusterEnd::OutOfRange {
-                            position: self.position,
-                            reason,
-                        })
-                    }
-                    MunitionEvent::Expired { point, .. } => {
-                        self.position = point;
-                        Some(ClusterEnd::Expired { position: point })
-                    }
-                    _ => None,
-                };
-                if end.is_some() {
-                    break;
+            let to = vec_add(start, vec_scale(self.velocity, step as f32));
+            if let Some(hit) = query.sweep(start, to) {
+                self.position = hit.point;
+                if let Some(direction) = vec_normalized(vec_sub(hit.point, start)) {
+                    self.emitter.direction = direction;
+                }
+                end = Some(ClusterEnd::Contact {
+                    position: hit.point,
+                    normal: hit.normal,
+                    target: hit.target,
+                });
+            } else if !bounds.contains(to) {
+                self.position = clip_to_bounds(bounds, start, to);
+                end = Some(ClusterEnd::OutOfRange {
+                    position: self.position,
+                    reason: OutOfRange::OutsideBounds,
+                });
+            } else {
+                self.position = to;
+                if let Some(direction) = vec_normalized(self.velocity) {
+                    self.emitter.direction = direction;
                 }
             }
-            if end.is_some() {
-                break;
-            }
-            if let Some(snapshot) = self.engine.snapshots().find(|shot| shot.id == self.id) {
-                self.position = snapshot.position;
-                self.velocity = snapshot.velocity;
-                let norm = self.velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
-                if norm > f32::EPSILON && norm.is_finite() {
-                    self.emitter.direction = self.velocity.map(|v| v / norm);
-                }
-            }
+
             self.age += step;
-            if self.age + 1e-9 >= LIFETIME.as_secs_f64() {
+            if end.is_none() && self.age + 1e-9 >= LIFETIME.as_secs_f64() {
                 end = Some(ClusterEnd::Expired {
                     position: self.position,
                 });
+            }
+            if end.is_some() {
                 break;
             }
         }

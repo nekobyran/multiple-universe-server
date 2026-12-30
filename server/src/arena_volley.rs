@@ -1,4 +1,9 @@
 //! Private room-scoped correlation of native NPC raycasts.
+#[path = "arena_grenade.rs"]
+pub(crate) mod grenade;
+pub(crate) use grenade::LauncherShot;
+#[path = "arena_projectile_scene.rs"]
+pub(crate) mod projectile_scene;
 #[path = "arena_mortar.rs"]
 pub(crate) mod mortar;
 #[path = "arena_tracker.rs"]
@@ -61,6 +66,7 @@ fn push_collider(
     eligible: bool,
     snapshot: ClientSnapshot,
     health: &BTreeMap<u32, BlockHealth>,
+    rotary: Option<&crate::identity::identity_rotary::RotaryVehicle>,
 ) {
     if !eligible {
         return;
@@ -72,7 +78,8 @@ fn push_collider(
         if block.hp == 0 {
             continue;
         }
-        let center = block_world_position(snapshot, *key);
+        let center = rotary.and_then(|state| state.block_world_position(snapshot, *key))
+            .unwrap_or_else(|| block_world_position(snapshot, *key));
         for axis in 0..3 {
             low[axis] = low[axis].min(center[axis] - BLOCK_SIZE * 0.5);
             high[axis] = high[axis].max(center[axis] + BLOCK_SIZE * 0.5);
@@ -100,7 +107,7 @@ fn tank_colliders(room: &ArenaRoom) -> Vec<TankCollider> {
             .is_none_or(|entry| entry.alive)
     };
     let mut out = Vec::new();
-    for member in room.members.values() {
+    for (ticket, member) in &room.members {
         let guid = member.player.id.get() as u64;
         let eligible = member.entered
             && !member.dismantled
@@ -114,6 +121,7 @@ fn tank_colliders(room: &ArenaRoom) -> Vec<TankCollider> {
             eligible,
             member.snapshot,
             &member.health,
+            room.rotary.get(ticket),
         );
     }
     for guid in room.bots.guids() {
@@ -132,6 +140,7 @@ fn tank_colliders(room: &ArenaRoom) -> Vec<TankCollider> {
             eligible,
             actor.snapshot(),
             health,
+            None,
         );
     }
     out
@@ -184,10 +193,25 @@ fn segment_hits_aabb(start: [f32; 3], step: [f32; 3], low: [f32; 3], high: [f32;
     true
 }
 
+#[derive(Clone, Copy)]
+pub enum EmitterTier {
+    Bow(u8),
+    GlowNear,
+    GlowFar,
+}
+
+impl EmitterTier {
+    pub(super) fn glow(muzzle: [f32; 3], center: [f32; 3]) -> Self {
+        let distance_sq = (0..3).map(|i| (center[i] - muzzle[i]).powi(2)).sum::<f32>();
+        if distance_sq < (2500.0_f32 * 0.32).powi(2) { Self::GlowNear } else { Self::GlowFar }
+    }
+}
+
 /// One shell after the room's munition step. The legacy correlation pellet and
 /// the authoritative engine shot both report through this shape, so the
 /// identity layer settles them with one code path.
 pub struct BotShellHit {
+    pub emitter_tier: Option<EmitterTier>,
     pub intent: BotFireIntent,
     pub weapon_type: u32,
     pub damage: u16,
@@ -195,16 +219,21 @@ pub struct BotShellHit {
     /// The damage was already attenuated from the real world impact point.
     /// The identity layer must not enqueue another direct-hit splash.
     pub area: bool,
+    /// Snapshot at collision time. A sibling round exhausting a live barrier
+    /// later in this batch must not turn this contact into a generator hit.
+    pub(crate) generator_hull: bool,
 }
 
 impl BotShellHit {
     fn from_projectile(projectile: BotProjectile) -> Self {
         Self {
             intent: projectile.intent,
+            emitter_tier: None,
             weapon_type: projectile.weapon_type,
             damage: projectile.damage,
             position: projectile.position,
             area: false,
+            generator_hull: false,
         }
     }
 }
@@ -257,7 +286,10 @@ pub fn advance_bot_projectiles(
         if let Some((_, guid, key, point)) = closest {
             if geometry.line_of_sight(start, point) == Some(true) {
                 shell.position = point;
-                complete.push((BotShellHit::from_projectile(shell), Some((guid, key))));
+                let mut hit = BotShellHit::from_projectile(shell);
+                hit.generator_hull = room.block_type_of(guid, key)
+                    .is_some_and(|kind| room.generator_exposed(guid, key, kind));
+                complete.push((hit, Some((guid, key))));
                 continue;
             }
         }
@@ -290,9 +322,16 @@ pub struct MunitionBlocked {
 /// One live engine munition, correlated back to the robot shot and the block
 /// that fired it.
 struct MunitionShell {
+    muzzle: [f32; 3],
+    emitter_tier: Option<u8>,
     intent: BotFireIntent,
     weapon_type: u32,
     damage: u16,
+    /// Recovered core and shield columns for the blast/impact route. A core
+    /// block takes `core_damage` instead of the module column (e.g. 3204020
+    /// 450 vs 300); an ordinary shield block takes `shield_damage`.
+    core_damage: u16,
+    shield_damage: Option<u16>,
     kind: MunitionKind,
     /// Engine envelope, retained for non-grenade projectile behavior.
     blast_radius: f32,
@@ -307,15 +346,18 @@ struct MunitionShell {
 
 #[derive(Clone, Copy)]
 struct MunitionVisual {
+    grenade: Option<LauncherShot>,
     guid: u64,
     rotation: [f32; 4],
     frame_cnt: u32,
     ticks_since_update: u8,
+    sent_rest: bool,
     skin_type: u32,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct PlayerEmitterVisual<'a> {
+    pub(crate) shot: Option<LauncherShot>,
     action_id: &'a [u8],
     frame_cnt: u32,
     skin_type: u32,
@@ -325,11 +367,13 @@ pub(crate) struct PlayerEmitterVisual<'a> {
 impl MunitionShell {
     fn hit(&self, position: [f32; 3]) -> BotShellHit {
         BotShellHit {
+            emitter_tier: self.emitter_tier.map(EmitterTier::Bow),
             intent: self.intent,
             weapon_type: self.weapon_type,
             damage: self.damage,
             position,
             area: false,
+            generator_hull: false,
         }
     }
 
@@ -424,37 +468,37 @@ impl RoomMunitions {
 
 /// Build a `MunitionSpec` from one recovered weapon row.
 ///
-/// Only fields the catalog really carries are used. The row in
-/// `player_projectile_without_damage_value` keeps a server body with zero
-/// settlement because its action row has no HP number; every other missing
-/// required key is reported instead of substituted. `3204010` consumes its
-/// recovered 300 module/core row.
+/// The bow uses the impact action of the selected charge stage. Its private
+/// HP calibration is distinct from the emitter's original shield attribute.
 pub fn munition_spec(
     catalog: &CombatCatalog,
     config: &SkillConfig,
 ) -> Result<MunitionSpec, &'static str> {
-    // `5104011` names a real damage/overlap action but carries no module HP
-    // number. Keep its room body authoritative with a zero settlement instead
-    // of substituting 40 or `drop_impulse`.
     let damage = match config.damage.filter(|damage| *damage > 0) {
         Some(damage) => damage,
         None if config.type_id == Some(3_204_010) => P1_3204010_DAMAGE,
-        None if config
-            .type_id
-            .is_some_and(player_projectile_without_damage_value) =>
+        // Preserve the private grenade HP setting for the survival variants.
+        // No original survivor hull column is available. Shields are separate.
+        None if config.is_bomb_projector()
+            && matches!(config.type_id, Some(5_004_100 | 5_004_101 | 1_004_100)) =>
         {
-            0
+            crate::arena::combat::BOT_GRENADE_DAMAGE
+        }
+        None if config.type_id.is_some_and(player_projectile_without_damage_value) => {
+            let emitter = catalog.emitter_action_id_for(config).ok_or("bow emitter")?;
+            let action = catalog.emitter_hit_action_id(emitter, config.type_id.ok_or("bow skill")?)
+                .ok_or("bow impact")?;
+            catalog.action_damage(action.as_bytes()).ok_or("bow damage")?.damage_vs_module
         }
         None => return Err("damage"),
     };
     let component = config.weapon_component.as_deref();
     let skill = config.component.as_deref().or(config.skill_type.as_deref());
     let emitter = catalog.emitter_profile(config);
-    let grenade = component == Some("weapon_projectile")
-        && matches!(
-            config.emitter_action_id(),
-            Some("emit_4100" | "emit_4101" | "emit_4004102")
-        );
+    // The venture charge bow inherits component_weapon._bullet_shoot.
+    // Its 50/60/70/100 force and 500 range use the same scale as 5104011.
+    let projectile = component == Some("weapon_projectile") || skill == Some("skill_charge_bow_car");
+    let grenade = config.is_bomb_projector();
     let kind = match component {
         Some("weapon_projectile") if grenade => MunitionKind::Grenade,
         Some("weapon_bomb_drone") => MunitionKind::BombDrone,
@@ -469,7 +513,12 @@ pub fn munition_spec(
     };
     let bomb_drone = kind == MunitionKind::BombDrone;
     let emitter_force = emitter.and_then(|row| row.force);
-    let speed = if grenade {
+    // `component_weapon_projectile._bullet_shoot` reads the emitted action's
+    // force, multiplies it by TANK_LEN_SCALE (10.0), then adds the inherited
+    // vehicle velocity. The skill row's muzzle_velocity is converted by the
+    // same scale in its aiming trajectory. Use the moving body's action first
+    // for every projectile row, not only the 4100 grenade family.
+    let speed = if projectile {
         emitter_force.or(config.muzzle_velocity)
     } else {
         config.muzzle_velocity.or(emitter_force)
@@ -477,7 +526,7 @@ pub fn munition_spec(
     .filter(|speed| *speed > 0.0)
     .ok_or("muzzle_velocity")?;
     let emitter_range = emitter.and_then(|row| row.max_range);
-    let max_range = if grenade {
+    let max_range = if projectile {
         emitter_range.or(config.max_distance)
     } else {
         config.max_distance.or(emitter_range)
@@ -505,20 +554,22 @@ pub fn munition_spec(
         kind
     };
     let emitter_lifetime = emitter.and_then(|row| row.lifetime);
-    let lifetime = if grenade {
+    let lifetime = if projectile {
         emitter_lifetime.or(config.persist_time)
     } else {
         config.persist_time.or(emitter_lifetime)
     }
     .filter(|lifetime| lifetime.is_finite() && *lifetime > 0.0)
     .unwrap_or(0.0);
-    // The native grenade launcher scales its force and horizontal range
-    // into scene units. Other projectile rows keep their own unit contracts.
-    let distance_scale = if grenade { BLOCK_SIZE } else { 1.0 };
+    // Native projectile and bomb-drone actions inherit
+    // `component_weapon.action_emit -> _bullet_shoot`. Both read the emitted
+    // action's force and maximum range in blueprint cells and convert them to
+    // scene units with the same 10.0 scale.
+    let distance_scale = if projectile || bomb_drone { BLOCK_SIZE } else { 1.0 };
     // `emit_*.geom.size` is the body collider, not an explosion radius. The
-    // zero-damage bodies and 3204010 have no recovered blast radius, so only
-    // a direct hit may settle them.
-    let no_splash = bomb_drone || config.type_id.is_some_and(player_projectile_single_point);
+    // Bow bodies do not use a general explosion. Glow applies its separate
+    // near/far overlap at impact, never a second engine explosion.
+    let no_splash = bomb_drone || config.type_id.is_some_and(player_projectile_no_engine_blast);
     Ok(MunitionSpec {
         kind,
         damage: f32::from(damage),
@@ -546,6 +597,9 @@ pub fn munition_spec(
         },
         drag: if bomb_drone {
             emitter.and_then(|row| row.drag).unwrap_or(0.0)
+        } else if config.skill_type.as_deref() == Some("skill_turret_bomb") {
+            // 12030 retains 0.98 after gravity on each recorded physics tick.
+            0.6
         } else {
             0.0
         },
@@ -554,6 +608,13 @@ pub fn munition_spec(
         } else {
             0.0
         },
+        // `collider_radius` is only populated for a recovered type-0
+        // projectile body. It describes the moving body itself, so it applies
+        // to every projectile kind that carries one rather than only to the
+        // bounced 4100 family. Point bodies and type-1/type-3 rows keep zero.
+        collision_radius: emitter
+            .and_then(|row| row.collider_radius)
+            .unwrap_or(0.0),
         ..MunitionSpec::NONE
     })
 }
@@ -565,8 +626,8 @@ fn shell_damage(spec: &MunitionSpec) -> u16 {
 /// Accepted room-owned projectile blocks, including the two inventory variants
 /// that equip the original 4100/4101 player skills. `3204010` consumes its
 /// P1-accepted value, `1004043` resolves the tier-2 午夜派对 alias row (240)
-/// and `5004041` the tier-1 PvE row (200). Only `5104011` still has no module
-/// HP number.
+/// and `5004041` the tier-1 PvE row (200). The venture bows have no
+/// recovered module HP number.
 pub fn player_authoritative_projectile(block_type: u32) -> bool {
     matches!(
         block_type,
@@ -574,26 +635,24 @@ pub fn player_authoritative_projectile(block_type: u32) -> bool {
             | 4_004_102
             | 1_004_100
             | 1_004_101
+            | 5_004_100
+            | 5_004_101
             | 3_204_020
             | 1_004_043
             | 5_004_041
             | 3_204_010
-            | 5_104_011
+            | 5_104_010 | 5_104_011
     )
 }
 
-/// Projectile rows whose recovered data carries no module HP number. Their
-/// bodies are server-authoritative, but a collision settles no HP until the
-/// original value is recovered. `3204010` left this set after P1 accepted
-/// 300 module/core damage, and `1004043`/`5004041` left it when the 午夜派对
-/// alias rows recovered 240 and 200.
+/// Neither bow has a single weapon-wide HP number. Only the impact action
+/// selected for a particular shot has a private damage profile.
 pub fn player_projectile_without_damage_value(block_type: u32) -> bool {
-    matches!(block_type, 5_104_011)
+    matches!(block_type, 5_104_010 | 5_104_011)
 }
 
-/// Rows whose recovered metadata carries no blast radius. `geom.size` is the
-/// emitter collider; the server must not turn it into an invented splash.
-fn player_projectile_single_point(block_type: u32) -> bool {
+/// These rows must never interpret the collider size as the blast radius.
+fn player_projectile_no_engine_blast(block_type: u32) -> bool {
     player_projectile_without_damage_value(block_type)
         || matches!(block_type, 3_204_010 | 1_004_043 | 5_004_041)
 }
@@ -610,61 +669,40 @@ pub(crate) fn player_emitter_for_member(
     catalog: &CombatCatalog,
     weapon: &crate::arena::combat::EquippedWeapon,
     barrel: Option<&crate::arena::combat::BarrelSnapshot>,
-    block: &crate::trial_messages::BlueprintBlock,
-    snapshot: ClientSnapshot,
+    mount: Option<[f32; 3]>,
     authoritative: bool,
 ) -> Option<([f32; 3], [f32; 3], Vec<u8>)> {
-    let server_block_center = if authoritative {
-        <[i16; 3]>::try_from(block.position.as_slice())
-            .ok()
-            .map(crate::arena::combat::grid_position_key)
-            .map(|key| block_world_position(snapshot, key))
-    } else {
-        None
-    };
-    barrel
-        .filter(|_| !authoritative || server_block_center.is_some())
-        .and_then(|barrel| {
-            player_emitter_launch(player, catalog, weapon, barrel, server_block_center)
-        })
-}
-
-/// Game3040 supplies the shoot direction. For authoritative rounds the
-/// position is the server's equipped-block center; the exact animated muzzle
-/// socket offset is not available in the room blueprint.
-pub(crate) fn player_emitter_launch(
-    player: u64,
-    catalog: &CombatCatalog,
-    weapon: &crate::arena::combat::EquippedWeapon,
-    barrel: &crate::arena::combat::BarrelSnapshot,
-    server_block_center: Option<[f32; 3]>,
-) -> Option<([f32; 3], [f32; 3], Vec<u8>)> {
+    let barrel = barrel?;
+    let server_block_center = if authoritative { Some(mount?) } else { None };
     let action = catalog.emitter_action_id_for(&weapon.config)?;
     let emitter = catalog.attack_emitter(&weapon.config)?;
-    let speed = weapon
-        .config
-        .muzzle_velocity
-        .or(emitter.force)
+    let speed = emitter
+        .force
+        .or(weapon.config.muzzle_velocity)
+        .map(|speed| speed * BLOCK_SIZE)
         .filter(|speed| speed.is_finite() && *speed > 0.0)?;
-    let index = usize::try_from(barrel.selected).unwrap_or(0);
-    let reported_position = *barrel.positions.get(index)?;
-    let position = server_block_center.unwrap_or(reported_position);
-    let direction = *barrel.directions.get(index)?;
-    let length = direction
-        .iter()
-        .map(|value| value * value)
-        .sum::<f32>()
-        .sqrt();
-    if !length.is_finite()
-        || length == 0.0
-        || !reported_position.iter().all(|value| value.is_finite())
-        || !position.iter().all(|value| value.is_finite())
+    let (position, direction) = if authoritative
+        && (weapon.config.is_bomb_projector() || weapon.weapon_type_id == 3_204_010)
     {
-        return None;
-    }
-    let direction = direction.map(|value| value / length);
-    let position = std::array::from_fn(|axis| position[axis] + direction[axis] * 5.0);
-    let impulse = direction.map(|value| value * speed * 10.0);
+        crate::arena::combat::skill_emitter::SkillEmitter::checked_barrel_pose(
+            barrel, barrel.selected_or_only()?, server_block_center?,
+        )?
+    } else {
+        let index = usize::try_from(barrel.selected).unwrap_or(0);
+        let reported_position = *barrel.positions.get(index)?;
+        let position = server_block_center.unwrap_or(reported_position);
+        let direction = *barrel.directions.get(index)?;
+        let length = direction.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if !length.is_finite() || length == 0.0
+            || !reported_position.iter().all(|value| value.is_finite())
+            || !position.iter().all(|value| value.is_finite())
+        {
+            return None;
+        }
+        let direction = direction.map(|value| value / length);
+        (std::array::from_fn(|axis| position[axis] + direction[axis] * 5.0), direction)
+    };
+    let impulse = direction.map(|value| value * speed);
     let frame = crate::arena_messages::projectile_fire(
         player,
         weapon.weapon_type_id,
@@ -711,10 +749,13 @@ pub(crate) fn player_emitter_visual<'a>(
     weapon: &'a crate::arena::combat::EquippedWeapon,
     request: &crate::arena::combat::CombatRequest,
     frame_cnt: u32,
+    mount: Option<(u32, [f32; 3])>,
+    barrel: Option<&crate::arena::combat::BarrelSnapshot>,
+    launch: Option<&([f32; 3], [f32; 3], Vec<u8>)>,
 ) -> Option<PlayerEmitterVisual<'a>> {
     let projectile_body = matches!(
         weapon.config.component(),
-        Some("skill_bomb_projector" | "skill_bomb_drone")
+        Some("skill_bomb_projector" | "skill_bomb_drone" | "skill_charge_bow_car")
     ) || weapon.config.weapon_component.as_deref()
         == Some("weapon_projectile");
     if !authoritative || !projectile_body {
@@ -736,7 +777,19 @@ pub(crate) fn player_emitter_visual<'a>(
             .and_then(serde_json::Value::as_bool),
         _ => None,
     };
+    let shot = if weapon.config.is_bomb_projector() || weapon.weapon_type_id == 3_204_010 {
+        let (hash, mount) = mount?;
+        let (position, direction, _) = launch?;
+        Some(LauncherShot::new(
+            block.block_type, weapon.weapon_type_id, hash, mount,
+            barrel?.selected_or_only()? as u32, *position, *direction,
+            skin_type, button_aggregate,
+        ))
+    } else {
+        None
+    };
     Some(PlayerEmitterVisual {
+        shot,
         action_id,
         frame_cnt,
         skin_type,
@@ -790,15 +843,13 @@ pub(crate) fn fire_bot_munition_with_visual(
     aim: [f32; 3],
     frame_cnt: u32,
     skin_type: u32,
-) -> Result<(MunitionSpec, Option<(Vec<u8>, Vec<u8>)>), &'static str> {
+) -> Result<(MunitionSpec, Option<Vec<Vec<u8>>>), &'static str> {
     let direction = std::array::from_fn::<_, 3, _>(|axis| aim[axis] - position[axis]);
     let length =
         (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2])
             .sqrt();
-    if weapon_type != 1_004_100
-        || config.component() != Some("skill_bomb_projector")
-        || config.weapon_component.as_deref() != Some("weapon_projectile")
-        || config.emitter_action_id() != Some("emit_1004100")
+    if !config.is_bomb_projector()
+        || config.emitter_action_id().is_none()
         || !length.is_finite()
         || length <= 1.0e-6
         || !position.iter().all(|value| value.is_finite())
@@ -818,38 +869,41 @@ pub(crate) fn fire_bot_munition_with_visual(
 
     let normalized = direction.map(|value| value * (1.0 / length));
     let rotation = player_emitter_rotation(normalized);
+    let owner = intent.tank_guid;
+    let plan = room.bots.actor(owner).map(|bot| bot.blueprint()).or_else(|| {
+        room.members.values()
+            .find(|member| member.player.id.get() as u64 == owner)
+            .map(|member| &member.plan)
+    }).ok_or("owner")?;
+    let gun = plan.plan.iter().find(|gun| gun.id == block).ok_or("weapon_block")?;
+    let grid = <[i16; 3]>::try_from(gun.position.as_slice()).map_err(|_| "weapon_grid")?;
+    let hash = crate::arena::combat::grid_position_key(grid);
+    let mount = room.target_block_center(owner, hash).ok_or("weapon_pose")?;
+    let shot = LauncherShot::new(
+        gun.block_type, weapon_type, hash, mount, 0, position, normalized, skin_type, None,
+    );
     let guid = crate::world::next_entity_guid();
-    let extra = player_emitter_extra(None);
+    let extra = shot.body_extra();
     let create = crate::arena_messages::create_emitter(&crate::arena_messages::EmitterCreate {
         guid,
         owner_id: intent.tank_guid,
         weapon_id: block,
         weapon_type,
         skin_type,
-        action_type_id: b"emit_1004100",
+        action_type_id: config.emitter_action_id().ok_or("emitter_action")?.as_bytes(),
         combat_type: -1,
         pos: position,
         rot: rotation,
         extra_args: &extra,
     });
-    let Ok(create) = create else {
-        return fire_bot_munition(
-            room,
-            catalog,
-            config,
-            intent,
-            block,
-            weapon_type,
-            position,
-            aim,
-        )
-        .map(|spec| (spec, None));
-    };
+    let create = create.map_err(|_| "emitter_frame")?;
     let visual = MunitionVisual {
+        grenade: Some(shot),
         guid,
         rotation,
         frame_cnt,
         ticks_since_update: 0,
+        sent_rest: false,
         skin_type,
     };
     let team = munition_team(room, intent.tank_guid);
@@ -874,10 +928,9 @@ pub(crate) fn fire_bot_munition_with_visual(
         grounded: 0,
         in_contact: 0,
     };
-    Ok((
-        spec,
-        Some((create, crate::arena_messages::physics_full(guid, &pose))),
-    ))
+    let mut frames: Vec<_> = shot.muzzle_action(catalog, config, owner, block).into_iter().collect();
+    frames.extend([create, crate::arena_messages::physics_full(guid, &pose)]);
+    Ok((spec, Some(frames)))
 }
 
 /// Start a player's accepted shot in the same room-owned world as bot shots.
@@ -903,10 +956,12 @@ pub(crate) fn fire_player_munition(
     };
     let rotation = player_emitter_rotation(direction);
     let engine_visual = visual.map(|visual| MunitionVisual {
+        grenade: visual.shot,
         guid: crate::world::next_entity_guid(),
         rotation,
         frame_cnt: visual.frame_cnt,
         ticks_since_update: 0,
+        sent_rest: false,
         skin_type: visual.skin_type,
     });
     let visual_guid = engine_visual.map(|visual| visual.guid);
@@ -925,7 +980,10 @@ pub(crate) fn fire_player_munition(
     let (Some(visual), Some(guid)) = (visual, visual_guid) else {
         return Ok(None);
     };
-    let extra = player_emitter_extra(visual.button_aggregate);
+    let extra = visual.shot.map_or_else(
+        || player_emitter_extra(visual.button_aggregate),
+        |shot| shot.body_extra(),
+    );
     let create = crate::arena_messages::create_emitter(&crate::arena_messages::EmitterCreate {
         guid,
         owner_id: owner,
@@ -986,12 +1044,23 @@ fn fire_munition(
         .and_then(|emitter| catalog.emitter_hit_action_id(emitter, weapon_type))
         .unwrap_or_else(|| format!("damage_{weapon_type}_0"));
     let grenade_blast = catalog.grenade_blast(action.as_bytes());
+    let damage = shell_damage(&spec);
+    let damage_profile = catalog.weapon_damage(weapon_type);
     world.shells.insert(
         id,
         MunitionShell {
+            muzzle: position,
+            // Keep the release tier on this body, not on the owner, who
+            // may have started charging the next arrow before impact.
+            emitter_tier: config.emitter_action_id()
+                .and_then(|id| id.strip_prefix("emit_5104010_"))
+                .and_then(|tier| tier.parse().ok()),
             intent,
             weapon_type,
-            damage: shell_damage(&spec),
+            damage,
+            core_damage: damage_profile.map_or(damage, |profile| profile.damage_vs_core),
+            shield_damage: catalog.shield_damage(weapon_type)
+                .or_else(|| damage_profile.and_then(|profile| profile.damage_vs_shield)),
             kind: spec.kind,
             blast_radius: spec.blast_radius,
             grenade_blast,
@@ -1007,6 +1076,33 @@ fn fire_munition(
 /// only skipped a target when both teams were known and equal.
 fn munition_team(room: &ArenaRoom, guid: u64) -> u32 {
     munition_team_key(guid, room.combat_teams.get(&guid).copied())
+}
+
+/// Game406 describes the replicated emitter from the recipient's viewpoint.
+/// It is independent of whether the current mode permits hull damage.
+pub(crate) fn sync_emitter_relations(
+    room: &ArenaRoom,
+    recipient: u64,
+    frames: &mut Vec<Vec<u8>>,
+) {
+    for index in (0..frames.len()).rev() {
+        let frame = &frames[index];
+        let Some((1042, offset)) = crate::wire::decode_message_id(frame) else { continue };
+        // The prefix of our own create_emitter encoder is three entity IDs
+        // followed by the weapon type. Keep unobserved families unchanged.
+        let body = &frame[offset..];
+        let (guid, n) = crate::fields::read_u64(body).expect("emitter id");
+        let (owner, m) = crate::fields::read_u64(&body[n..]).expect("emitter owner");
+        let (_, k) = crate::fields::read_u64(&body[n + m..]).expect("emitter weapon");
+        let (weapon, _) = crate::fields::read_u32(&body[n + m + k..]).expect("emitter type");
+        if matches!(weapon,
+            4100 | 4101 | 4_004_102 | 1_004_100 | 5_004_100 | 5_004_101
+            | 1021 | 4090 | 6010 | 12030 | 2_013_010 | 3_204_010 | 3_404_010 | 3_511_020
+        ) {
+            let hostile = owner != recipient && munition_team(room, owner) != munition_team(room, recipient);
+            frames.insert(index + 1, crate::arena_messages::sync_hostile_summon(guid, hostile));
+        }
+    }
 }
 
 fn munition_team_key(guid: u64, team: Option<u8>) -> u32 {
@@ -1113,6 +1209,7 @@ pub(crate) fn advance_munitions_with_controlled_vehicles(
     room: &mut ArenaRoom,
     geometry: &crate::arena_geometry::ArenaGeometry,
     controlled: Vec<TankColliders>,
+    mut construction: Option<(&CombatCatalog, &mut crate::arena_skills::PlacedSkills)>,
 ) -> Vec<(BotShellHit, Option<(u64, u32)>)> {
     tracker::advance(room);
     mortar::advance(room);
@@ -1128,6 +1225,8 @@ pub(crate) fn advance_munitions_with_controlled_vehicles(
     } else {
         Arc::new(tanks.iter().cloned().chain(controlled).collect())
     };
+    let mut collision = projectile_scene::ProjectileWorld::new(room, geometry, &collision_tanks);
+    collision.cells = grenade::projectile_cells(room, construction.as_ref().map(|(_, p)| &**p));
     let mut events = Vec::new();
     let mut observer_frames = Vec::new();
     for (owner, world) in room.munitions.owners.iter_mut() {
@@ -1140,6 +1239,7 @@ pub(crate) fn advance_munitions_with_controlled_vehicles(
         let mut scene = MunitionScene::from_shared(Arc::clone(&mesh));
         scene.set_shared_tanks(Arc::clone(&collision_tanks));
         scene.ignore_player(Some(*owner));
+        let scene = collision.for_owner(scene, *owner);
         for event in engine.step(&scene) {
             events.push((*owner, event));
         }
@@ -1148,6 +1248,13 @@ pub(crate) fn advance_munitions_with_controlled_vehicles(
                 continue;
             };
             let is_tracker = tracker::is_tracker_weapon(shell.weapon_type);
+            // A collision removes the engine body before its snapshot is
+            // produced. Arm the next fixed step from the last live snapshot.
+            if shell.weapon_type == 4070
+                && snapshot.age + crate::arena::BOT_TICK_SECONDS >= mortar::FULL_EFFECT_TIME
+            {
+                shell.blast_radius = mortar::FULL_RADIUS;
+            }
             let Some(visual) = shell.visual.as_mut() else {
                 continue;
             };
@@ -1155,6 +1262,13 @@ pub(crate) fn advance_munitions_with_controlled_vehicles(
             visual.ticks_since_update += 1;
             let interval = if is_tracker { 1 } else { 3 };
             if visual.ticks_since_update == interval {
+                visual.ticks_since_update = 0;
+                let at_rest = snapshot.kind == crate::munitions::MunitionKind::Grenade
+                    && snapshot.velocity == [0.0; 3] && snapshot.angular_velocity == [0.0; 3];
+                if at_rest && visual.sent_rest {
+                    continue;
+                }
+                visual.sent_rest = at_rest;
                 if is_tracker {
                     let speed = snapshot.velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
                     if speed.is_finite() && speed > 0.0 {
@@ -1162,12 +1276,18 @@ pub(crate) fn advance_munitions_with_controlled_vehicles(
                             player_emitter_rotation(snapshot.velocity.map(|v| v / speed));
                     }
                 }
+                let (rotation, angular_velocity) =
+                    if snapshot.kind == crate::munitions::MunitionKind::Grenade {
+                        (snapshot.rotation, snapshot.angular_velocity)
+                    } else {
+                        (visual.rotation, [0.0; 3])
+                    };
                 let pose = ClientSnapshot {
                     frame_cnt: visual.frame_cnt,
                     pos: snapshot.position,
-                    rotation: visual.rotation,
+                    rotation,
                     velocity: snapshot.velocity,
-                    angular_velocity: [0.0; 3],
+                    angular_velocity,
                     grounded: 0,
                     in_contact: 0,
                 };
@@ -1175,7 +1295,6 @@ pub(crate) fn advance_munitions_with_controlled_vehicles(
                     lifecycle_recipient(*owner, shell.weapon_type),
                     crate::arena_messages::physics_interval(visual.guid, &pose, interval),
                 ));
-                visual.ticks_since_update = 0;
             }
         }
     }
@@ -1186,12 +1305,33 @@ pub(crate) fn advance_munitions_with_controlled_vehicles(
             MunitionEvent::Collision {
                 id,
                 point,
+                center,
+                first_contact,
+                first_target,
                 normal,
                 target,
                 ..
             } => {
                 let Some(shell) = take_shell(&mut room.munitions, owner, id) else {
                     continue;
+                };
+                let building = target.filter(|hit| hit.player == 0).map(|hit| hit.block);
+                if let Some(guid) = building
+                    && let Some((catalog, placed)) = construction.as_mut()
+                {
+                    grenade::damage_direct_cell(
+                        room, placed, catalog, &shell, guid, &mut observer_frames,
+                    );
+                }
+                // Never interpret a placement GUID as a tank block hash.
+                let target = target.filter(|hit| hit.player != 0);
+                let exposed = |guid, hash| room.block_type_of(guid, hash)
+                    .is_some_and(|kind| room.generator_exposed(guid, hash, kind));
+                let generator_hull = target.is_some_and(|hit| exposed(hit.player, hit.block as u32));
+                let direct_hit = || {
+                    let mut hit = shell.hit(point);
+                    hit.generator_hull = generator_hull;
+                    hit
                 };
                 if tracker::is_tracker_weapon(shell.weapon_type) {
                     if let Some(visual) = shell.visual {
@@ -1210,27 +1350,55 @@ pub(crate) fn advance_munitions_with_controlled_vehicles(
                     );
                     if let Some(target) = target {
                         complete
-                            .push((shell.hit(point), Some((target.player, target.block as u32))));
+                            .push((direct_hit(), Some((target.player, target.block as u32))));
+                    }
+                    continue;
+                }
+                if shell.weapon_type == 4070 && shell.blast_radius > 0.0 {
+                    let direct = target.map(|hit| (hit.player, hit.block as u32));
+                    let shield = |kind| crate::arena::combat::is_shield_block(kind)
+                        || crate::arena::combat::is_ult_shield_block(kind);
+                    if let Some((guid, hash)) = direct
+                        && !generator_hull
+                        && room.block_type_of(guid, hash).is_some_and(shield)
+                    {
+                        complete.push((shell.hit(point), direct));
+                        continue;
+                    }
+                    let before = complete.len();
+                    if direct.is_some() {
+                        complete.push((direct_hit(), direct));
+                    }
+                    // Reuse the private linear falloff until per-block mortar
+                    // HP samples are available. Never debit a direct hit twice.
+                    let blast = crate::arena::combat::GrenadeBlast { radius: shell.blast_radius };
+                    for hit in grenade_targets(room, owner, point, blast.radius, direct) {
+                        let generator = exposed(hit.target, hit.block_hash);
+                        if !generator && room.block_type_of(hit.target, hit.block_hash).is_some_and(shield) {
+                            continue;
+                        }
+                        let damage = blast.damage_at(shell.damage, hit.distance);
+                        if damage > 0 {
+                            let mut radial = shell.blast_hit(point, damage);
+                            radial.generator_hull = generator;
+                            complete.push((radial, Some((hit.target, hit.block_hash))));
+                        }
+                    }
+                    if complete.len() == before {
+                        complete.push((shell.hit(point), None));
                     }
                     continue;
                 }
                 if let Some(visual) = shell.visual
-                    && shell.kind == MunitionKind::Grenade
+                    && let Some(shot) = visual.grenade
                 {
-                    let impact = crate::arena_messages::BombProjectorImpact {
-                        attacker: owner,
-                        block: shell.block,
-                        emitter: visual.guid,
-                        weapon_type: shell.weapon_type,
-                        skin_type: visual.skin_type,
-                        point,
-                        normal,
-                        target: target.map(|target| (target.player, target.block as u32)),
-                    };
-                    for body in crate::arena_messages::bomb_projector_impact_actions(&impact)
-                        .expect("the bounded impact actions fit the frame")
-                    {
-                        observer_frames.push((owner, body));
+                    let key = target.map(|target| (target.player, target.block as u32))
+                        .or_else(|| building.map(|guid| (guid, 0)));
+                    for body in shot.impact(
+                        room, owner, shell.block, visual.guid, key, center,
+                        first_contact.unwrap_or(point), normal, first_target,
+                    ) {
+                        observer_frames.push((0, body));
                     }
                 }
                 if shell.kind == MunitionKind::BombDrone
@@ -1238,33 +1406,82 @@ pub(crate) fn advance_munitions_with_controlled_vehicles(
                 {
                     frames.push(frame);
                 }
-                queue_emitter_delete(
-                    owner,
-                    &shell,
-                    EmitterDestroyReason::Hit,
-                    &mut observer_frames,
-                );
-                match target {
-                    Some(_) if shell.damage == 0 => {
-                        // The recovered hit action for this row names no module
-                        // HP. The body still ends on the real collision, but no
-                        // zero-damage Game301 is queued.
+                let reason = if shell.kind == MunitionKind::Grenade
+                    && target.is_none() && first_contact.is_none()
+                {
+                    EmitterDestroyReason::SelfBomb
+                } else {
+                    EmitterDestroyReason::Hit
+                };
+                if !collision.cells.is_empty()
+                    && let Some((catalog, placed)) = construction.as_mut()
+                    && (generator_hull || !target.is_some_and(|hit| room.block_type_of(hit.player, hit.block as u32)
+                        .is_some_and(|kind| crate::arena::combat::is_shield_block(kind)
+                            || crate::arena::combat::is_ult_shield_block(kind))))
+                {
+                    grenade::damage_cells(
+                        room, &shell, center, &collision.cells, catalog, placed, &mut observer_frames,
+                    );
+                }
+                queue_emitter_delete(owner, &shell, reason, &mut observer_frames);
+                if shell.weapon_type == 3_204_010 {
+                    if let Some(hit) = target {
+                        complete.push((direct_hit(), Some((hit.player, hit.block as u32))));
                     }
-                    Some(target) => complete
-                        .push((shell.hit(point), Some((target.player, target.block as u32)))),
+                    grenade::glow_overlap(room, &shell, point, center, target, &mut complete);
+                    continue;
+                }
+                // emit_5004100 only runs overlap_5004100 on a body hit.
+                // Preserve the contact for effects above and for shield
+                // interception, but never charge a second direct hit on hull.
+                let target = target.filter(|hit| {
+                    shell.weapon_type != 5_004_100
+                        || !generator_hull && room.block_type_of(hit.player, hit.block as u32).is_some_and(|kind| {
+                            crate::arena::combat::is_shield_block(kind)
+                                || crate::arena::combat::is_ult_shield_block(kind)
+                        })
+                });
+                match target {
+                    Some(target) if shell.damage == 0 => {
+                        // The bow's shield column is independent of hull HP.
+                        // Never queue a zero-damage 301 for ordinary blocks.
+                        let key = (target.player, target.block as u32);
+                        if !generator_hull && player_projectile_without_damage_value(shell.weapon_type)
+                            && room.block_type_of(key.0, key.1)
+                                .is_some_and(crate::arena::combat::is_shield_block)
+                        {
+                            complete.push((shell.hit(point), Some(key)));
+                        }
+                    }
+                    Some(target) => {
+                        complete.push((direct_hit(), Some((target.player, target.block as u32))));
+                    }
                     None => {
-                        // A wall/ground hit has no block to settle. Only a
-                        // catalog-confirmed grenade builds one radial
-                        // settlement from the real impact point. Other bodies
-                        // keep their previous engine-envelope behavior.
+                        // Ground, wall and overlap-only contacts all use the
+                        // actual blast centre from the physics step.
                         let mut settled = false;
                         if let Some(blast) = shell.grenade_blast {
                             for hit in grenade_targets(room, owner, point, blast.radius, None) {
-                                let damage = blast.damage_at(shell.damage, hit.distance);
-                                complete.push((
-                                    shell.blast_hit(point, damage),
-                                    Some((hit.target, hit.block_hash)),
-                                ));
+                                let Some(block_type) = room.block_type_of(hit.target, hit.block_hash)
+                                else {
+                                    continue;
+                                };
+                                let exposed = room.generator_exposed(hit.target, hit.block_hash, block_type);
+                                let base = if !exposed && crate::arena::combat::is_shield_block(block_type) {
+                                    let Some(damage) = shell.shield_damage else { continue };
+                                    damage
+                                } else if crate::arena::combat::is_core(block_type) {
+                                    shell.core_damage
+                                } else {
+                                    shell.damage
+                                };
+                                let damage = blast.damage_at(base, hit.distance);
+                                if damage == 0 {
+                                    continue;
+                                }
+                                let mut radial = shell.blast_hit(point, damage);
+                                radial.generator_hull = exposed;
+                                complete.push((radial, Some((hit.target, hit.block_hash))));
                                 settled = true;
                             }
                         } else if shell.blast_radius > 0.0 {
@@ -1361,9 +1578,12 @@ fn queue_emitter_delete(
     }
 }
 
-/// Tracker, mortar and player grenade bodies are server-owned for every peer,
-/// including the firing player. Other player-launched projectiles retain the
-/// native local owner copy and suppress the mirrored lifecycle from the owner.
+/// Tracker, non-local mortar and player-authoritative projectile bodies are server-owned
+/// for every peer, including the firing player. The official occupy-play
+/// capture shows the firing device receiving its own 4100 `1042`, `108` pose
+/// and `510` deletion frames after sending 3040/3041, with no s2c `1020`.
+/// Other player-launched projectiles retain the native local owner copy and
+/// suppress the mirrored lifecycle from the owner.
 fn lifecycle_recipient(owner: u64, weapon_type: u32) -> u64 {
     if tracker::is_tracker_weapon(weapon_type)
         || mortar::is_mortar_weapon(weapon_type)
@@ -1647,7 +1867,7 @@ pub struct BlastHit {
     pub distance: f32,
 }
 
-fn quaternion_rotate(rotation: [f32; 4], value: [f32; 3]) -> [f32; 3] {
+pub(crate) fn quaternion_rotate(rotation: [f32; 4], value: [f32; 3]) -> [f32; 3] {
     let norm = rotation.iter().map(|v| v * v).sum::<f32>().sqrt();
     if !norm.is_finite() || norm <= f32::EPSILON {
         return value;
@@ -1679,6 +1899,10 @@ pub fn block_world_position(snapshot: ClientSnapshot, block_hash: u32) -> [f32; 
         f32::from(grid[1]) * BLOCK_SIZE,
         f32::from(grid[2]) * BLOCK_SIZE,
     ];
+    local_world_position(snapshot, local)
+}
+
+pub(crate) fn local_world_position(snapshot: ClientSnapshot, local: [f32; 3]) -> [f32; 3] {
     let rotated = quaternion_rotate(snapshot.rotation, local);
     [
         rotated[0] + snapshot.pos[0],
@@ -1687,8 +1911,14 @@ pub fn block_world_position(snapshot: ClientSnapshot, block_hash: u32) -> [f32; 
     ]
 }
 
-fn block_distance(snapshot: ClientSnapshot, block_hash: u32, point: [f32; 3]) -> f32 {
-    let world = block_world_position(snapshot, block_hash);
+fn block_distance(
+    snapshot: ClientSnapshot,
+    block_hash: u32,
+    point: [f32; 3],
+    rotary: Option<&crate::identity::identity_rotary::RotaryVehicle>,
+) -> f32 {
+    let world = rotary.and_then(|state| state.block_world_position(snapshot, block_hash))
+        .unwrap_or_else(|| block_world_position(snapshot, block_hash));
     ((world[0] - point[0]).powi(2) + (world[1] - point[1]).powi(2) + (world[2] - point[2]).powi(2))
         .sqrt()
 }
@@ -1713,7 +1943,7 @@ pub fn grenade_targets(
     };
     let mut hits = Vec::new();
     let mut seen = BTreeSet::new();
-    for member in room.members.values() {
+    for (ticket, member) in &room.members {
         let guid = member.player.id.get() as u64;
         if !member.entered
             || member.participation != Participation::Combat
@@ -1733,7 +1963,7 @@ pub fn grenade_targets(
             if block.hp == 0 || exclude == Some((guid, *block_hash)) {
                 continue;
             }
-            let distance = block_distance(member.snapshot, *block_hash, position);
+            let distance = block_distance(member.snapshot, *block_hash, position, room.rotary.get(ticket));
             if distance.is_finite() && distance <= radius && seen.insert((guid, *block_hash)) {
                 hits.push(BlastHit {
                     target: guid,
@@ -1769,7 +1999,7 @@ pub fn grenade_targets(
             if block.hp == 0 || exclude == Some((guid, *block_hash)) {
                 continue;
             }
-            let distance = block_distance(snapshot, *block_hash, position);
+            let distance = block_distance(snapshot, *block_hash, position, None);
             if distance.is_finite() && distance <= radius && seen.insert((guid, *block_hash)) {
                 hits.push(BlastHit {
                     target: guid,

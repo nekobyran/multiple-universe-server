@@ -14,6 +14,7 @@
 //! rather than duplicated.
 
 use crate::fields::{self, FieldError};
+use crate::party::PartyRecord;
 use crate::wire;
 
 #[path = "arena_mass_center.rs"]
@@ -62,6 +63,144 @@ pub fn encode_prepare_finish_hint(state: u32, finish_time: f64) -> Vec<u8> {
 pub fn encode_gameplay_start(finish_time: f64) -> Vec<u8> {
     let mut out = message_id(1305);
     out.extend(fields::encode_f64(finish_time));
+    out
+}
+
+/// Game2120 `c_sync_race_map_info { party_id, circuit_data, block_guids[],
+/// item_guids[] }`. The circuit fields preserve the native IDL order. Player
+/// checkpoint items are sent in their persisted array order.
+pub fn encode_race_map_info(
+    record: &PartyRecord,
+    laps: u8,
+    has_finish_line: bool,
+) -> Result<Vec<u8>, FieldError> {
+    let mut out = message_id(2120);
+    out.extend(fields::encode_u64(record.party_id));
+    out.extend(fields::encode_u64(record.party_id));
+    out.push(0);
+    out.extend(fields::encode_u64(record.owner));
+    out.extend(fields::encode_string(record.desc.as_bytes())?);
+    out.extend(fields::encode_u64(0));
+    out.push(0);
+    out.extend(fields::encode_u64(0));
+    out.extend(fields::encode_u64(0));
+    out.extend(fields::encode_u64(record.updated_at));
+    out.push(laps);
+    out.push(u8::from(has_finish_line));
+    out.extend(fields::encode_uleb32(record.blocks.len()));
+    for block in &record.blocks {
+        out.extend(fields::encode_u32(block.type_id));
+        out.push(block.rot);
+        out.extend(fields::encode_vector3(block.local_pos));
+        out.extend(fields::encode_uleb32(block.cells_x.len()));
+        for value in &block.cells_x {
+            out.extend(fields::encode_i16(*value));
+        }
+        out.extend(fields::encode_uleb32(block.cells_y.len()));
+        for value in &block.cells_y {
+            out.extend(fields::encode_i16(*value));
+        }
+        out.extend(fields::encode_uleb32(block.cells_z.len()));
+        for value in &block.cells_z {
+            out.extend(fields::encode_i16(*value));
+        }
+    }
+    out.extend(fields::encode_uleb32(0));
+    out.extend(fields::encode_uleb32(record.items.len()));
+    for item in &record.items {
+        out.extend(fields::encode_u32(item.type_id));
+        out.extend(fields::encode_rotation(item.rot));
+        out.extend(fields::encode_vector3(item.pos));
+        out.extend(fields::encode_string(item.custom_data.as_bytes())?);
+    }
+    out.extend(fields::encode_uleb32(record.blocks.len()));
+    for block in &record.blocks {
+        out.extend(fields::encode_u64(block.guid));
+    }
+    out.extend(fields::encode_uleb32(record.items.len()));
+    for item in &record.items {
+        out.extend(fields::encode_u64(item.guid));
+    }
+    Ok(out)
+}
+
+/// Game2121 `c_race_prepare_countdown {}`.
+pub fn encode_race_prepare_countdown() -> Vec<u8> {
+    message_id(2121)
+}
+
+/// Game2122 `c_race_start { start_time:double }`.
+pub fn encode_race_start(start_time: f64) -> Vec<u8> {
+    let mut out = message_id(2122);
+    out.extend(fields::encode_f64(start_time));
+    out
+}
+
+/// Game2124 `c_sync_race_turns_time`.
+pub fn encode_race_turns_time(
+    start_time: f64,
+    min_round_time: f64,
+    current_round: u8,
+    recover: bool,
+) -> Vec<u8> {
+    let mut out = message_id(2124);
+    out.extend(fields::encode_f64(start_time));
+    out.extend(fields::encode_f64(min_round_time));
+    out.push(current_round);
+    out.push(u8::from(recover));
+    out
+}
+
+/// Game2125 `c_sync_race_checkpoint_rank`.
+pub fn encode_race_checkpoint_rank(
+    guid: u64,
+    arrived_count: u8,
+    checkpoint_index: u8,
+    rank_info: &str,
+) -> Vec<u8> {
+    let mut out = message_id(2125);
+    out.extend(fields::encode_u64(guid));
+    out.push(arrived_count);
+    out.push(checkpoint_index);
+    out.extend(fields::encode_string(rank_info.as_bytes()).expect("rank JSON is a native string"));
+    out
+}
+
+/// Game2129 `c_sync_check_point { check_point_data[], next_index }`.
+/// Each entry is `item_guid:uint64, status:uint8`; status 1 is the native
+/// passed state used to hide a completed checkpoint on the minimap.
+pub fn encode_race_checkpoint_status(items: &[(u64, u8)], next_index: u8) -> Vec<u8> {
+    let mut out = message_id(2129);
+    out.extend(fields::encode_uleb32(items.len()));
+    for (guid, status) in items {
+        out.extend(fields::encode_u64(*guid));
+        out.push(*status);
+    }
+    out.push(next_index);
+    out
+}
+
+/// Game2126 `c_sync_race_turns_rank`.
+pub fn encode_race_turns_rank(
+    guid: u64,
+    arrived_count: u8,
+    all_time: f64,
+    is_end: bool,
+    rank_info: &str,
+) -> Vec<u8> {
+    let mut out = message_id(2126);
+    out.extend(fields::encode_u64(guid));
+    out.push(arrived_count);
+    out.extend(fields::encode_f64(all_time));
+    out.push(u8::from(is_end));
+    out.extend(fields::encode_string(rank_info.as_bytes()).expect("rank JSON is a native string"));
+    out
+}
+
+/// Game2141 `c_sync_race_all_time { all_time:double }`.
+pub fn encode_race_all_time(all_time: f64) -> Vec<u8> {
+    let mut out = message_id(2141);
+    out.extend(fields::encode_f64(all_time));
     out
 }
 
@@ -642,7 +781,7 @@ pub fn update_tank_plan(
     catalog: &crate::arena::combat::CombatCatalog,
     garage_mode: u32,
 ) -> Result<Vec<u8>, FieldError> {
-    let mass = if mass.is_finite() && mass >= ARENA_TANK_MASS {
+    let mass = if mass.is_finite() && mass > 0.0 {
         mass
     } else {
         ARENA_TANK_MASS
@@ -654,6 +793,7 @@ pub fn update_tank_plan(
 #[derive(Clone, Copy)]
 pub(crate) struct PlanGeometry {
     center: [f32; 3],
+    mass_center: [f32; 3],
     inertia: [f32; 3],
 }
 
@@ -661,8 +801,17 @@ impl PlanGeometry {
     fn fallback(mass: f32) -> Self {
         Self {
             center: ARENA_TANK_MASS_CENTER,
+            mass_center: ARENA_TANK_MASS_CENTER,
             inertia: ARENA_TANK_INERTIA.map(|value| value * mass),
         }
+    }
+
+    pub(crate) fn mass_center(&self) -> [f32; 3] {
+        self.mass_center
+    }
+
+    pub(crate) fn inertia(&self) -> [f32; 3] {
+        self.inertia
     }
 }
 
@@ -677,17 +826,18 @@ pub(crate) fn plan_geometry(
         Ok(Some(value)) => {
             body.center[0] = value.horizontal[0];
             body.center[2] = value.horizontal[1];
+            body.mass_center = value.mass_center;
             match value.vertical {
                 Ok(y) => body.center[1] = y,
                 Err(error) => eprintln!("vehicle vertical mass center unavailable: {error}"),
             }
-            // Single-core captures retain [400, 200, 400], not a cell's moments.
-            if !matches!(plan.plan.as_slice(), [only] if crate::arena::combat::is_core(only.block_type)) {
-                match mass_center::inertia(catalog, garage_mode, plan, body.center) {
-                    Ok(computed) => body.inertia = computed,
-                    Err(error) => eprintln!("vehicle inertia unavailable: {error}"),
-                }
-            }
+            // Every assembly keeps the recovered [400, 200, 400] axis floor,
+            // including multi-block vehicles whose computed moments fall
+            // below it. A single 1001/1051 keeps the bare default; 1061 and
+            // 3612041 still use their recovered geometry above this floor.
+            body.inertia = std::array::from_fn(|axis| {
+                value.inertia[axis].max(ARENA_TANK_INERTIA[axis])
+            });
         }
         Ok(None) => {}
         Err(error) => eprintln!("vehicle mass center unavailable: {error}"),
@@ -702,9 +852,25 @@ pub fn plan_mass(
     plan: &crate::trial_messages::BlueprintData,
 ) -> f32 {
     match combat.total_mass(crate::blueprints::garage_mode(plan.id), plan) {
-        Ok(mass) if mass.is_finite() && mass >= ARENA_TANK_MASS => mass,
+        Ok(mass) if mass.is_finite() && mass > 0.0 => mass,
         _ => ARENA_TANK_REFERENCE_MASS,
     }
+}
+
+/// Strict center used by garage inspection. Unlike Game1000, no component is
+/// replaced by a whole-body fallback when recovered block data is absent.
+pub(crate) fn strict_blueprint_center(
+    catalog: &crate::arena::combat::CombatCatalog,
+    plan: &crate::trial_messages::BlueprintData,
+) -> Result<[f32; 3], String> {
+    let center = mass_center::centers(
+        catalog,
+        crate::blueprints::garage_mode(plan.id),
+        plan,
+    )?
+    .ok_or_else(|| "blueprint has no blocks".to_owned())?;
+    let y = center.vertical?;
+    Ok([center.horizontal[0], y, center.horizontal[1]])
 }
 
 /// Game1033 `c_cleanup_self`: the scene module's dismantle acknowledgement.
@@ -1016,82 +1182,6 @@ pub fn combat_action(
     Ok(out)
 }
 
-/// The collision values already settled by the room's authoritative munition.
-pub(crate) struct BombProjectorImpact {
-    pub attacker: u64,
-    pub block: u64,
-    pub emitter: u64,
-    pub weapon_type: u32,
-    pub skin_type: u32,
-    pub point: [f32; 3],
-    pub normal: [f32; 3],
-    pub target: Option<(u64, u32)>,
-}
-
-/// Observer-only impact presentation for a real 410x collision.
-pub(crate) fn bomb_projector_impact_actions(
-    impact: &BombProjectorImpact,
-) -> Result<[Vec<u8>; 2], fields::FieldError> {
-    fn vector(value: [f32; 3]) -> rmpv::Value {
-        rmpv::Value::Map(vec![
-            ("custom_packb_type".into(), "vector".into()),
-            (
-                "value".into(),
-                rmpv::Value::Array(
-                    value
-                        .into_iter()
-                        .map(|axis| rmpv::Value::F64(f64::from(axis)))
-                        .collect(),
-                ),
-            ),
-        ])
-    }
-
-    fn pack(fields: Vec<(rmpv::Value, rmpv::Value)>) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        rmpv::encode::write_value(&mut bytes, &rmpv::Value::Map(fields))
-            .expect("writing MsgPack to Vec cannot fail");
-        bytes
-    }
-
-    let mut extra = vec![
-        ("weapon_type".into(), impact.weapon_type.into()),
-        ("skin_type".into(), impact.skin_type.into()),
-        ("hit_pos".into(), vector(impact.point)),
-        ("hit_normal".into(), vector(impact.normal)),
-    ];
-    if let Some((_, block_hash)) = impact.target {
-        extra.push(("tgt_block_hash".into(), block_hash.into()));
-    }
-    // The owner's native 1020 has its own session. These two observer actions
-    // share an independent, nonzero per-emitter session instead of inventing
-    // an association with the owner's muzzle action.
-    let session = (impact.emitter % u64::from(u32::MAX)) as u32 + 1;
-    let mut action = crate::arena::combat::ActionRecord {
-        action_type: b"sfx_410003".to_vec(),
-        attacker: impact.attacker,
-        block_guid: impact.block,
-        emit_guid: impact.emitter,
-        target: impact.target.map_or(0, |(target, _)| target),
-        session,
-        extra_args: pack(extra),
-        data: pack(vec![
-            ("pos".into(), vector(impact.point)),
-            // This action's configured external dir_y is +Y, independently of
-            // the actual impact normal retained in extra_args.
-            ("dir".into(), vector([0.0, 1.0, 0.0])),
-            ("skin_type".into(), impact.skin_type.into()),
-        ]),
-    };
-    let sfx = combat_action(&action)?;
-    action.action_type = b"sound_410001".to_vec();
-    action.data = pack(vec![
-        ("pos".into(), vector(impact.point)),
-        ("skin_type".into(), impact.skin_type.into()),
-    ]);
-    Ok([sfx, combat_action(&action)?])
-}
-
 fn sfx_action_data(record: &crate::arena::combat::ActionRecord) -> Vec<u8> {
     if !record.action_type.starts_with(b"sfx_") {
         return record.data.clone();
@@ -1141,6 +1231,15 @@ pub fn hero_damage(attacker: u64, source_type: u16, attacker_pos: [f32; 3]) -> V
 /// Fallback for callers without a surviving blueprint.
 pub fn block_destroy(tank: u64, block: u32, mass: f32) -> Vec<u8> {
     block_destroy_with_geometry(tank, block, mass, PlanGeometry::fallback(mass))
+}
+
+/// A destroyed one-block projection has zero mass but retains the minimum
+/// inertia vector in each of the three recorded Game1021 removals.
+pub(crate) fn projection_destroy(tank: u64, block: u32) -> Vec<u8> {
+    block_destroy_with_geometry(tank, block, 0.0, PlanGeometry {
+        inertia: ARENA_TANK_INERTIA,
+        ..PlanGeometry::fallback(0.0)
+    })
 }
 
 pub(crate) fn block_destroy_with_geometry(
@@ -1703,10 +1802,21 @@ pub fn create_robot(
     out.extend(fields::encode_u64(skin_type));
     out.extend(fields::encode_u32(col_id));
     out.push(1); // enable_master
-    out.push(1); // enable_team
+    // Unteamed projections inherit the master's relation, not a shared team 0.
+    let unteamed_projection = master_guid != 0 && team_id == 0 && (109..=120).contains(&type_id);
+    out.push(u8::from(!unteamed_projection));
     out.push(ctrl_type);
     out.extend(fields::encode_uleb32(0)); // painting_plans
     Ok(out)
+}
+
+/// Update the pose in a cached Game540 without allocating new block IDs.
+pub(crate) fn set_projection_pose(frame: &mut [u8], pose: &crate::client_gameplay::ClientSnapshot) {
+    let (_, prefix) = crate::wire::decode_message_id(frame).expect("encoded robot");
+    let (_, name) = fields::read_string(&frame[prefix + 8..]).expect("encoded robot name");
+    let offset = prefix + 8 + name + 4;
+    frame[offset..offset + 12].copy_from_slice(&fields::encode_vector3(pose.pos));
+    frame[offset + 12..offset + 28].copy_from_slice(&fields::encode_rotation(pose.rotation));
 }
 
 /// Game1620 `c_create_build_block { block_guid:uint64, coord:vector3,

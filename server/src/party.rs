@@ -151,6 +151,13 @@ pub struct PartyCircuit {
 }
 
 impl PartyCircuit {
+    /// Older saves number blocks and items from one. In the client these
+    /// share the entity registry with players. Reserve a distinct segment
+    /// below room IDs (bit 61) and dynamic block IDs (bit 62).
+    pub(crate) fn entity_guid(sequence: u64) -> u64 {
+        if sequence < 1 << 60 { (1 << 60) | sequence } else { sequence }
+    }
+
     pub fn from_record(record: &PartyRecord) -> Self {
         Self {
             blocks: record.blocks.clone(),

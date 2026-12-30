@@ -48,6 +48,7 @@ pub(crate) enum GuidedEnd {
 #[derive(Clone, Copy, Debug)]
 struct GuidedTrack {
     last_position: Vec3,
+    last_direction: Option<Vec3>,
     collision: Option<SweepHit>,
 }
 
@@ -108,6 +109,7 @@ impl GuidedMissileTracker {
             key,
             GuidedTrack {
                 last_position: position,
+                last_direction: None,
                 collision: None,
             },
         );
@@ -180,8 +182,30 @@ impl GuidedMissileTracker {
         if truncated {
             return Err(GuidedError::OutsideDomain);
         }
+        let delta: Vec3 = std::array::from_fn(|axis| position[axis] - track.last_position[axis]);
+        let length = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if length > f32::EPSILON {
+            track.last_direction = Some(delta.map(|v| v / length));
+        }
         track.last_position = position;
         Ok(GuidedMotion::Flying(position))
+    }
+
+    /// Only the trial supports commanded detonation. A 3032 contains no
+    /// position. Private pivot assumption: the reported point is the tail
+    /// of emit_1004060's 50-unit body. Sweep to the nose, stopping at cover.
+    pub(super) fn trial_nose(
+        &mut self, owner: u64, bullet: u64, room: &mut ArenaRoom, geometry: &ArenaGeometry,
+    ) {
+        let Some(track) = self.tracks.get(&(owner, bullet)) else { return };
+        let Some(direction) = track.last_direction else { return };
+        if track.collision.is_some() {
+            return;
+        }
+        let nose = std::array::from_fn(|i| track.last_position[i] + direction[i] * 50.0);
+        if let Err(error) = self.advance(owner, bullet, nose, room, geometry) {
+            eprintln!("trial missile nose outside sweep: {error:?}");
+        }
     }
 
     /// Consume a track exactly once. A report without observed collision is
@@ -201,6 +225,10 @@ impl GuidedMissileTracker {
 
     pub(crate) fn contains(&self, owner: u64, bullet: u64) -> bool {
         self.tracks.contains_key(&(owner, bullet))
+    }
+
+    pub(super) fn has_flight(&self, owner: u64, bullet: u64) -> bool {
+        self.tracks.get(&(owner, bullet)).is_some_and(|track| track.last_direction.is_some())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -243,6 +271,47 @@ fn visible_from_impact(geometry: &ArenaGeometry, impact: SweepHit, target: Vec3)
         return true;
     }
     geometry.line_of_sight(start, target) == Some(true)
+}
+
+/// Trial 1210 explicitly permits detonation in flight. Use the last swept
+/// position, never an unverified coordinate from the explosion request.
+pub(super) fn trial_blast(
+    room: &mut ArenaRoom,
+    mut blast: MissileBlast,
+    end: GuidedEnd,
+    geometry: &ArenaGeometry,
+    catalog: &CombatCatalog,
+) -> Vec<HitOutcome> {
+    let point = match end {
+        GuidedEnd::Collision(hit) => hit.point,
+        GuidedEnd::ClientReported(point) => point,
+    };
+    let mut tanks = volley::munition_tanks(room);
+    filter_collision_tanks(&mut tanks, blast.owner, &room.combat_teams);
+    let mut hits = Vec::new();
+    for tank in tanks {
+        for block in &tank.blocks {
+            let distance = tank.block_surface_distance(block, point);
+            if distance > volley::MISSILE_BLAST_RADIUS {
+                continue;
+            }
+            let visible = match end {
+                GuidedEnd::Collision(hit) => visible_from_impact(geometry, hit, block.center),
+                GuidedEnd::ClientReported(_) => point == block.center
+                    || geometry.line_of_sight(point, block.center) == Some(true),
+            };
+            if visible {
+                hits.push(BlastHit {
+                    target: tank.player,
+                    block_hash: block.block as u32,
+                    distance,
+                });
+            }
+        }
+    }
+    // emit_1004060 specifies overlap but no HP value. Private trial only.
+    blast.damage = 300;
+    volley::resolve_missile_hits(room, &blast, point, hits, catalog, true)
 }
 
 /// Apply the existing private missile damage and 40-unit blast policy, but

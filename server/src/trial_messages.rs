@@ -378,6 +378,13 @@ pub fn encode_stage_state(state: u8) -> Vec<u8> {
     out
 }
 
+/// Game1224 carries an absolute server timestamp in seconds.
+pub fn encode_stage_timer(finish_ms: u64) -> Vec<u8> {
+    let mut out = message_id(1224);
+    out.extend(fields::encode_f64(finish_ms as f64 / 1000.0));
+    out
+}
+
 /// Game1220 `c_stage_finish`.
 pub fn encode_stage_finish(result: u8, first_pass: u8, stage: u32) -> Vec<u8> {
     let mut out = message_id(1220);

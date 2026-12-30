@@ -78,6 +78,7 @@ pub(super) fn final_plan_weapons(
         if emitter.is_none()
             && !weapon.config.is_direct_attack()
             && !weapon.config.is_melee_attack()
+            && crate::arena_bot_skill_emitters::classify(block.block_type, &weapon).is_none()
         {
             continue;
         }
@@ -108,18 +109,25 @@ pub(crate) fn bot_weapon_spec(
     let range = weapon
         .config
         .max_distance
+        .map(|value| value * crate::arena::volley::BLOCK_SIZE)
         .or_else(|| {
             catalog
                 .emitter_profile(&weapon.config)
                 .and_then(|profile| profile.max_range)
         })
         .unwrap_or(preferred_distance);
-    let (range, cooldown_seconds) = if block_type == 4020
-        && weapon.weapon_type_id == 1004020
-        && weapon.config.weapon_component.as_deref() == Some("weapon_auto_shoot")
-    {
-        // Existing 4020 acquisition policy and AUTO_GUN_SHOOT_INTERVAL.
-        (350.0, Some(0.5))
+    let (range, cooldown_seconds) = if let Some(cooldown) = weapon.config.auto_gun_interval() {
+        let range = if block_type == 4020
+            && weapon.weapon_type_id == 1004020
+            && weapon.config.weapon_component.as_deref() == Some("weapon_auto_shoot")
+        {
+            350.0
+        } else {
+            range
+        };
+        (range, Some(cooldown))
+    } else if let Some(cooldown) = weapon.config.hand_gun_interval() {
+        (range, Some(cooldown))
     } else if crate::arena_bot_skill_emitters::classify(block_type, weapon).is_some() {
         (range, weapon.config.cd.or_else(|| weapon.config.fire_cadence()))
     } else {

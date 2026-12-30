@@ -1,7 +1,7 @@
 //! Login-channel message codecs for the original NeoX login group.
 //!
 //! Scope (message IDs are only meaningful inside one network group, so these
-                                                                 //!
+                                                                  //!
 //! Requests (client2login): 200 s_verify_version {protocol_md5:string,
 //! engine_version:u32, client_version:u32, extra_info:string, raw_ip:string,
 //! platform:string}, 222 s_verify_ticket {ticket:bytes, package:string},
@@ -12,7 +12,7 @@
 //! Field wire shapes come from `crate::fields` (big-endian fixed-width scalars,
 //! ULEB32 length prefix for string/bytes). `string` fields are carried as raw
 //! octets (`Vec<u8>`) and follow the corrected native contract
-                                                                 //!   * encode: `<uleb32(strlen + 1)><content><NUL>` — the trailing NUL is
+                                                                  //!   * encode: `<uleb32(strlen + 1)><content><NUL>` — the trailing NUL is
 //!     included by the native writer (`0x95c2a0` adds one to `strlen`), so
 //!     empty -> `01 00` and "abc" -> `04 61 62 63 00`.
 //!   * decode: `fields::read_string` consumes the whole declared field and

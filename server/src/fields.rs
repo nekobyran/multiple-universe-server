@@ -1,6 +1,6 @@
 //! Original NeoX primitive field codec, established from reviewed ARM64 helpers.
 //!
-                                                                                                                                                                 //! (executed from libclient.so leaves).
+                                                                                                                                                                   //! (executed from libclient.so leaves).
 //!
 //! Wire contract:
 //!   * fixed-width scalars: big-endian, no tag byte, no length prefix

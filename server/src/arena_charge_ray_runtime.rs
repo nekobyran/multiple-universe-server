@@ -17,6 +17,11 @@ use crate::trial_messages::{BlueprintBlock, BlueprintData};
 pub(crate) const WEAPON_TYPE: u32 = 3_704_010;
 const PULSE_INTERVAL: Duration = Duration::from_millis(100);
 const PULSE_COUNT: u32 = 10;
+/// 2023-08-17 player table row 18 (裂空 3704010): each of the eight hits deals
+/// 10 module / 10 core, then the final explosion deals 320 module / 320 core.
+/// The pulse value now comes from the recovered weapon row; this constant is
+/// the separate final blast the same row publishes.
+pub(crate) const FINAL_BLAST_DAMAGE: u16 = 320;
 
 pub(crate) fn manages(block_type: u32, weapon_type: u32) -> bool {
     (block_type, weapon_type) == (WEAPON_TYPE, WEAPON_TYPE)
@@ -183,7 +188,7 @@ impl RoomChargeRays {
         actions.map(|action| view.frame(action, skill_id))
     }
 
-    pub(super) fn cancel(&mut self, member: MemberId, block: u64) -> Option<Vec<u8>> {
+    pub(crate) fn cancel(&mut self, member: MemberId, block: u64) -> Option<Vec<u8>> {
         let mut slot = self.active.remove(&(member, block))?;
         let action = slot.charge.cancel()?;
         Some(slot.view.frame(action, slot.skill_id))
@@ -215,7 +220,8 @@ impl ChargeSlot {
         step: &mut ChargeStep,
     ) -> bool {
         // Keep the existing private HP fallback when the catalog has no
-        // independently recovered railgun damage number.
+        // independently recovered railgun pulse number; the final blast uses
+        // the separately published 320 from the same player table row.
         let damage = self.config.damage.unwrap_or(super::DAMAGE_4020);
         match charge_ray_hit::execute(
             room,
@@ -224,6 +230,7 @@ impl ChargeSlot {
             self.view.attacker,
             self.view.block_guid,
             damage,
+            FINAL_BLAST_DAMAGE,
             catalog,
         ) {
             ChargeRayExecution::Fired {
@@ -305,6 +312,12 @@ pub(crate) fn advance(
         .and_then(|member| member.skills.get_mut(&block_guid))
     {
         state.stop(&slot.config, now);
+        if let Some(cd) = slot.config.release_cooldown() {
+            step.frames.push(crate::arena_messages::skill_cd_start(
+                block_guid,
+                cd,
+            ));
+        }
     }
     step
 }

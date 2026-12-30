@@ -68,7 +68,21 @@ impl IdentityCore {
     pub(super) fn tick_stage_1110(&mut self) -> Result<(), IdentityError> {
         for room_id in self.rooms.ids() {
             if self.rooms.get(room_id).is_some_and(|room| !room.wave_credits.is_empty()) {
-                self.settle_wave_credits(room_id)?;
+                let kill_stage = self
+                    .game_sessions
+                    .values()
+                    .filter_map(Option::as_ref)
+                    .any(|game| {
+                        game.arena == Some(room_id)
+                            && game.trial.as_ref().is_some_and(|trial| {
+                                crate::trial::is_kill_stage(trial.stage())
+                            })
+                    });
+                if kill_stage {
+                    self.settle_stage_combat_credit(room_id)?;
+                } else {
+                    self.settle_wave_credits(room_id)?;
+                }
                 continue;
             }
             let Some((target, attacker, ticket)) = self.rooms.get(room_id).and_then(|room| {

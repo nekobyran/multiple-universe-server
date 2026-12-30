@@ -36,6 +36,79 @@ pub const SHIELD_STAGE_ID: u32 = 1150;
 /// Builder tutorial, with a recovered starter and one builder in the bag.
 pub const BUILDER_STAGE_ID: u32 = 1230;
 pub const JET_STAGE_ID: u32 = 1170;
+/// Single recovered trigger 5035 in scene group 123.
+pub const CAMOUFLAGE_STAGE_ID: u32 = 1140;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StageKillTask {
+    pub task: u32,
+    pub npc_id: u32,
+    pub tank_tpl: u32,
+    pub count: u32,
+}
+
+// Task ids and counts come from info_task.nxs. NPC ids and tank templates
+// come from info_npc.nxs and info_tank_conf.DATA.
+const KILL_TASKS_1050: &[StageKillTask] = &[
+    StageKillTask { task: 130, npc_id: 61080, tank_tpl: 61080, count: 1 },
+    StageKillTask { task: 140, npc_id: 61090, tank_tpl: 61090, count: 1 },
+];
+const KILL_TASKS_1070: &[StageKillTask] = &[
+    StageKillTask { task: 170, npc_id: 61100, tank_tpl: 61030, count: 5 },
+];
+const KILL_TASKS_1090: &[StageKillTask] = &[
+    StageKillTask { task: 190, npc_id: 61120, tank_tpl: 61120, count: 2 },
+];
+const KILL_TASKS_1120: &[StageKillTask] = &[
+    StageKillTask { task: 230, npc_id: 61240, tank_tpl: 61240, count: 1 },
+    StageKillTask { task: 240, npc_id: 61250, tank_tpl: 61250, count: 1 },
+];
+const KILL_TASKS_1130: &[StageKillTask] = &[
+    StageKillTask { task: 260, npc_id: 61190, tank_tpl: 61190, count: 1 },
+];
+const KILL_TASKS_1180: &[StageKillTask] = &[
+    StageKillTask { task: 310, npc_id: 61160, tank_tpl: 61160, count: 1 },
+    StageKillTask { task: 320, npc_id: 61170, tank_tpl: 61170, count: 1 },
+    StageKillTask { task: 330, npc_id: 61180, tank_tpl: 61180, count: 1 },
+];
+const KILL_TASKS_1210: &[StageKillTask] = &[
+    StageKillTask { task: 360, npc_id: 61270, tank_tpl: 61270, count: 1 },
+    StageKillTask { task: 370, npc_id: 61280, tank_tpl: 61280, count: 1 },
+    StageKillTask { task: 380, npc_id: 61290, tank_tpl: 61290, count: 1 },
+];
+
+const KILL_STAGE_TASKS: &[(u32, &[StageKillTask])] = &[
+    (1050, KILL_TASKS_1050),
+    (1070, KILL_TASKS_1070),
+    (1090, KILL_TASKS_1090),
+    (1120, KILL_TASKS_1120),
+    (1130, KILL_TASKS_1130),
+    (1180, KILL_TASKS_1180),
+    (1210, KILL_TASKS_1210),
+];
+
+pub(crate) fn stage_kill_tasks(stage: u32) -> Option<&'static [StageKillTask]> {
+    KILL_STAGE_TASKS
+        .iter()
+        .find_map(|(id, tasks)| (*id == stage).then_some(*tasks))
+}
+
+pub(crate) fn is_kill_stage(stage: u32) -> bool {
+    stage_kill_tasks(stage).is_some()
+}
+
+pub(crate) fn is_combat_sequence_npc(npc: u32) -> bool {
+    KILL_STAGE_TASKS
+        .iter()
+        .flat_map(|(_, tasks)| tasks.iter())
+        .any(|task| task.npc_id == npc)
+}
+
+pub(crate) fn next_kill_task(stage: u32, task: u32) -> Option<StageKillTask> {
+    let tasks = stage_kill_tasks(stage)?;
+    let index = tasks.iter().position(|entry| entry.task == task)?;
+    tasks.get(index + 1).copied()
+}
 
 struct RingCourse {
     task: u32,
@@ -117,8 +190,11 @@ pub struct TrialState {
     npc_guid: Option<u64>,
     pending_npc_kill: Option<u64>,
     wave: Vec<u64>,
+    kill_count: u32,
     finished: bool,
     started: bool,
+    combat_deadline_ms: Option<u64>,
+    timer_announced: bool,
     editor_open: bool,
     intro_editor_pending: bool,
     returning_from_fall: bool,
@@ -153,8 +229,11 @@ impl TrialState {
             npc_guid: None,
             pending_npc_kill: None,
             wave: Vec::new(),
+            kill_count: 0,
             finished: false,
             started: false,
+            combat_deadline_ms: None,
+            timer_announced: false,
             editor_open: false,
             returning_from_fall: false,
             intro_editor_pending: matches!(stage, 1150 | 1170 | 1220 | 1230),
@@ -181,6 +260,22 @@ impl TrialState {
 
     pub fn started(&self) -> bool {
         self.started
+    }
+
+    pub(crate) fn uses_combat_room(&self) -> bool {
+        matches!(
+            self.stage,
+            FIRST_STAGE_ID
+                | DELETE_STAGE_ID
+                | LEAP_STAGE_ID
+                | JET_STAGE_ID
+                | WAVE_STAGE_ID
+                | MELEE_STAGE_ID
+                | EMP_STAGE_ID
+                | SHIELD_STAGE_ID
+                | BUILDER_STAGE_ID
+                | CAMOUFLAGE_STAGE_ID
+        ) || is_kill_stage(self.stage)
     }
 
     pub(crate) fn finish_intro(&mut self) -> Result<Option<Vec<u8>>, TrialError> {
@@ -367,10 +462,18 @@ impl TrialState {
         } else {
             PREPARE_STATE
         }));
+        if reenter && self.timer_announced && !self.finished
+            && let Some(deadline) = self.combat_deadline_ms
+        {
+            frames.push(trial_messages::encode_stage_timer(deadline));
+        }
         if let Some(task) = self.current_task {
             frames.push(trial_messages::encode_task_add(task));
             if reenter && self.stage == WAVE_STAGE_ID && task == 100 && self.wave.len() < 3 {
                 frames.push(trial_messages::encode_task_update(100, 0, 3 - self.wave.len() as u32));
+            }
+            if reenter && self.kill_count > 0 && is_kill_stage(self.stage) {
+                frames.push(trial_messages::encode_task_update(task, 0, self.kill_count));
             }
         }
         if reenter && let Some((guid, task)) = self.area_trigger {
@@ -521,6 +624,7 @@ impl TrialState {
             // Scene 115, info_temp_trigger_spawn. The second ring requires task 150.
             150 => Some((5024, [140.0, 15.0, 340.0], 100.0)),
             160 => Some((5025, [120.0, -20.0, -250.0], 100.0)),
+            270 => Some((5035, [-2640.0, 8.0, 880.0], 100.0)),
             1200 => Some((5042, [-109.0, 2.0, 768.0], 180.0)),
             1210 => Some((5043, [-109.0, 239.0, 2377.0], 180.0)),
             _ => None,
@@ -602,7 +706,9 @@ impl TrialState {
         }
         let task = self.current_task?;
         match (self.stage, task) {
-            (DELETE_STAGE_ID, 62 | 63) | (LEAP_STAGE_ID, 150 | 160) => {}
+            (DELETE_STAGE_ID, 62 | 63)
+            | (LEAP_STAGE_ID, 150 | 160)
+            | (CAMOUFLAGE_STAGE_ID, 270) => {}
             _ => return None,
         }
         let (kind, target, radius) = Self::area_target(task)?;
@@ -610,7 +716,9 @@ impl TrialState {
     }
 
     pub(crate) fn course_finish_reached(&self) -> bool {
-        self.course_area().is_some_and(|(task, _, _, reached)| matches!(task, 63 | 160) && reached)
+        self.course_area().is_some_and(|(task, _, _, reached)| {
+            matches!(task, 63 | 160 | 270) && reached
+        })
     }
 
     /// The caller must persist completion before passing `first_pass` for the final ring.
@@ -624,7 +732,7 @@ impl TrialState {
             self.area_trigger = Some((guid, task));
             frames.push(trial_messages::encode_stage_area_trigger(guid, kind, target));
         }
-        if !reached || (matches!(task, 63 | 160) && first_pass.is_none()) {
+        if !reached || (matches!(task, 63 | 160 | 270) && first_pass.is_none()) {
             return frames;
         }
         if let Some((guid, _)) = self.area_trigger.take() {
@@ -642,6 +750,91 @@ impl TrialState {
             frames.push(trial_messages::encode_stage_state(3));
             frames.push(trial_messages::encode_stage_finish(1, u8::from(first_pass), self.stage));
         }
+        frames
+    }
+
+    pub(crate) fn kill_stage_current(&self) -> Option<(StageKillTask, u32)> {
+        if !self.started || self.finished {
+            return None;
+        }
+        let task = self.current_task?;
+        let tasks = stage_kill_tasks(self.stage)?;
+        let definition = tasks.iter().find(|entry| entry.task == task)?;
+        Some((*definition, self.kill_count))
+    }
+
+    pub(crate) fn kill_stage_target(&self) -> Option<(StageKillTask, u64, u32)> {
+        let (task, kills) = self.kill_stage_current()?;
+        Some((task, self.npc_guid?, kills))
+    }
+
+    pub(crate) fn kill_stage_needs_spawn(&self) -> bool {
+        self.kill_stage_current().is_some() && self.npc_guid.is_none()
+    }
+
+    pub(crate) fn set_kill_stage_target(&mut self, guid: u64) {
+        if self.kill_stage_current().is_some() {
+            self.npc_guid = Some(guid);
+        }
+    }
+
+    /// Consume one confirmed target death. The caller spawns the next target
+    /// before calling, and records the final completion before passing it in.
+    pub(crate) fn advance_kill_stage(
+        &mut self,
+        guid: u64,
+        next_guid: Option<u64>,
+        first_pass: Option<bool>,
+    ) -> Vec<Vec<u8>> {
+        let Some((definition, kills)) = self.kill_stage_current() else {
+            return Vec::new();
+        };
+        if self.npc_guid != Some(guid) {
+            return Vec::new();
+        }
+        let done = kills + 1;
+        let task_done = done >= definition.count;
+        let next = if task_done {
+            next_kill_task(self.stage, definition.task)
+        } else {
+            None
+        };
+        if (!task_done || next.is_some()) && next_guid.is_none() {
+            return Vec::new();
+        }
+        if task_done && next.is_none() && first_pass.is_none() {
+            return Vec::new();
+        }
+        let mut frames = vec![trial_messages::encode_task_update(
+            definition.task,
+            0,
+            done.min(definition.count),
+        )];
+        if !task_done {
+            self.kill_count = done;
+            self.npc_guid = next_guid;
+            return frames;
+        }
+        frames.push(trial_messages::encode_task_finish(definition.task));
+        if let Some(next) = next {
+            self.current_task = Some(next.task);
+            self.kill_count = 0;
+            self.npc_guid = next_guid;
+            frames.push(trial_messages::encode_task_add(next.task));
+            return frames;
+        }
+        let first_pass = first_pass.expect("validated final pass");
+        self.current_task = None;
+        self.kill_count = 0;
+        self.npc_guid = None;
+        self.pending_npc_kill = None;
+        self.finished = true;
+        frames.push(trial_messages::encode_stage_state(3));
+        frames.push(trial_messages::encode_stage_finish(
+            1,
+            u8::from(first_pass),
+            self.stage,
+        ));
         frames
     }
 
@@ -883,6 +1076,42 @@ impl TrialState {
              trial_messages::encode_stage_finish(0, 0, EMP_STAGE_ID)]
     }
 
+    pub(crate) fn defeat_combat_stage(&mut self) -> Vec<Vec<u8>> {
+        if !self.started || self.finished {
+            return Vec::new();
+        }
+        if !is_kill_stage(self.stage) && self.stage != CAMOUFLAGE_STAGE_ID {
+            return Vec::new();
+        }
+        let mut frames = Vec::new();
+        if let Some((guid, _)) = self.area_trigger.take() {
+            frames.push(crate::arena_messages::delete_entity(guid));
+        }
+        self.current_task = None;
+        self.kill_count = 0;
+        self.npc_guid = None;
+        self.pending_npc_kill = None;
+        self.wave.clear();
+        self.finished = true;
+        frames.push(trial_messages::encode_stage_state(3));
+        frames.push(trial_messages::encode_stage_finish(0, 0, self.stage));
+        frames
+    }
+
+    pub(crate) fn defeat_stage(&mut self) -> Vec<Vec<u8>> {
+        if !self.started || self.finished {
+            return Vec::new();
+        }
+        match self.stage {
+            FIRST_STAGE_ID => self.defeat_first_stage(),
+            WAVE_STAGE_ID => self.defeat_wave(),
+            MELEE_STAGE_ID => self.defeat_melee_stage(),
+            SHIELD_STAGE_ID | JET_STAGE_ID => self.defeat_ring_course(),
+            EMP_STAGE_ID => self.defeat_emp_stage(),
+            _ => self.defeat_combat_stage(),
+        }
+    }
+
     fn ring_course(&self) -> Option<&'static RingCourse> {
         let course = match self.stage {
             SHIELD_STAGE_ID => &SHIELD_COURSE,
@@ -967,7 +1196,7 @@ impl TrialState {
     }
 
     pub(crate) fn defeat_ring_course(&mut self) -> Vec<Vec<u8>> {
-        if self.ring_pending.is_some() {
+        if self.ring_course().is_none() || self.ring_pending.is_some() {
             return Vec::new();
         }
         let mut output = Vec::new();
@@ -1029,6 +1258,37 @@ impl TrialState {
         } else {
             Vec::new()
         }
+    }
+
+    // info_stage.time_limit for the timed kill objectives. The native
+    // three-second preparation countdown precedes the single stage clock.
+    fn combat_time_limit_ms(&self) -> Option<u64> {
+        match self.stage {
+            1070 => Some(30_000),
+            1180 | 1210 => Some(20_000),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn start_combat_clock(&mut self, now_ms: u64) {
+        if let Some(limit) = self.combat_time_limit_ms() {
+            self.combat_deadline_ms.get_or_insert(now_ms + 3_000 + limit);
+        }
+    }
+
+    pub(crate) fn combat_expired(&self, now_ms: u64) -> bool {
+        !self.finished && self.combat_deadline_ms.is_some_and(|end| now_ms >= end)
+    }
+
+    pub(crate) fn pending_timer(&mut self, now_ms: u64) -> Option<Vec<u8>> {
+        let end = self.combat_deadline_ms?;
+        if self.finished || self.timer_announced || now_ms >= end
+            || now_ms < end - self.combat_time_limit_ms()?
+        {
+            return None;
+        }
+        self.timer_announced = true;
+        Some(trial_messages::encode_stage_timer(end))
     }
 
     /// Game4631 `s_stage_start`; the client drives the countdown itself.

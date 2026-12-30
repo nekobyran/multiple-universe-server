@@ -41,6 +41,48 @@ pub const GAME_BOMB_DRONE_EXPLODE: u16 = 2176;
 
 const EPSILON: f32 = 1.0e-6;
 
+/// Distance and velocity of an unpowered straight shot after native 30 Hz
+/// damping. Sum all complete steps, then interpolate the last segment.
+/// Used by the hook's locked ray and the EMP's 0.75 s effect deadline.
+pub(crate) fn damped_flight(speed: f32, drag: f32, seconds: f32) -> (f32, f32) {
+    let hz = f64::from(crate::arena::SCENE_PHYSICS_HZ);
+    let steps = f64::from(seconds) * hz;
+    let retain = 1.0 - f64::from(drag) / hz;
+    let initial = f64::from(speed);
+    let velocity = initial * retain.powf(steps.floor());
+    let distance = (initial - velocity) * retain / f64::from(drag)
+        + velocity * retain * steps.fract() / hz;
+    (distance as f32, velocity as f32)
+}
+
+// 4100 keeps the first terrain contact while the body continues moving.
+// In the archived 1042/108/1038 sequences the blast follows it by 90 frames.
+const GRENADE_TERRAIN_FUSE: f32 = 3.0;
+// Eight low-terrain impacts in the official capture match a 0.4 effective
+// restitution after the native 30 Hz gravity and 0.98 velocity recurrence.
+// The recovered common/col_mgr default 0.1 does not reproduce those impacts.
+const GRENADE_WORLD_RESTITUTION: f32 = 0.4;
+/// Recovered `common/col_mgr` surface friction defaults for the same native
+/// terrain-persist material.
+const GRENADE_STATIC_FRICTION: f32 = 0.8;
+const GRENADE_DYNAMIC_FRICTION: f32 = 0.5;
+/// Uniform solid sphere: I = 2/5 m R^2, so the rotational term is
+/// independent of mass when impulses are applied per unit mass.
+const GRENADE_SPHERE_INERTIA: f32 = 0.4;
+const GRENADE_CONTACT_OFFSET: f32 = 0.01;
+// The pre-solver spin limit is visible in the flat 4100 rolling samples.
+// The impulse after a contact can exceed it until the following step.
+const GRENADE_PRE_SOLVE_SPIN: f32 = 7.0;
+// Fit the discrete contact at frame 27772 (gap 0.281) separately from
+// swept contacts (smallest observed positive gap 0.405).
+const GRENADE_CONTACT_SLOP: f32 = 0.3;
+// At 30 Hz, six quiet ticks and 0.98 retention give the observed last
+// five rolling steps after 266655 for 0.847 < 2E/m < 0.883 as the cutoff.
+// This fit also keeps the independent 27862 sample moving at speed 0.727.
+// Include spin in the energy so a sliding, spinning round cannot sleep early.
+const GRENADE_REST_ENERGY_X2: f32 = 0.86;
+const GRENADE_REST_DELAY: f32 = 0.2;
+
 #[inline]
 fn add(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -96,6 +138,43 @@ fn rotate(v: Vec3, axis: Vec3, angle: f32) -> Vec3 {
         add(scale(v, cos), scale(cross(axis, v), sin)),
         scale(axis, dot(axis, v) * (1.0 - cos)),
     )
+}
+
+/// Hamilton product of two `[x, y, z, w]` quaternions.
+fn quaternion_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+/// Advance an orientation by one constant-angular-velocity step.
+fn integrate_rotation(
+    rotation: [f32; 4],
+    angular_velocity: Vec3,
+    dt: f32,
+) -> [f32; 4] {
+    let speed = length(angular_velocity);
+    if !speed.is_finite() || speed <= EPSILON || !dt.is_finite() || dt <= 0.0 {
+        return rotation;
+    }
+    let half_angle = speed * dt * 0.5;
+    let factor = half_angle.sin() / speed;
+    let delta = [
+        angular_velocity[0] * factor,
+        angular_velocity[1] * factor,
+        angular_velocity[2] * factor,
+        half_angle.cos(),
+    ];
+    let next = quaternion_mul(delta, rotation);
+    let norm = next.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if norm.is_finite() && norm > EPSILON {
+        next.map(|value| value / norm)
+    } else {
+        rotation
+    }
 }
 
 /// Turn `current` towards `desired` by at most `max_turn` radians.
@@ -183,6 +262,11 @@ pub struct MunitionSpec {
     /// Damage per hit / per detonation, from the weapon configuration.
     pub damage: f32,
     pub speed: f32,
+    /// One-time world-up velocity added at launch by the recovered `emit`
+    /// row's `up_force`. Steering later acts on the resulting velocity.
+    pub launch_up_speed: f32,
+    /// Increase in commanded forward speed per second for powered missiles.
+    pub forward_acceleration: f32,
     /// Downward acceleration; `0.0` keeps the trajectory straight.
     pub gravity: f32,
     /// Maximum travelled distance; `0.0` disables the range limit.
@@ -197,7 +281,7 @@ pub struct MunitionSpec {
     pub trigger_radius: f32,
     /// Missile turn rate in radians per second; `0.0` flies straight.
     pub turn_rate: f32,
-    /// Powered-body thrust and drag from the recovered `emit` row.
+    /// Powered-body thrust and per-second drag, including measured passive drag.
     pub thrust: f32,
     pub drag: f32,
     /// Powered-body mass; thrust is divided by it.
@@ -210,6 +294,10 @@ pub struct MunitionSpec {
     pub cluster_spread: f32,
     /// Whether this munition may damage its own team.
     pub friendly_fire: bool,
+    /// Collision sphere radius from the emitter's `geom.size[0]`. A positive
+    /// value makes every traversing munition use the swept sphere query; zero
+    /// keeps the centre-line query used by mines and point-like projectiles.
+    pub collision_radius: f32,
 }
 
 impl MunitionSpec {
@@ -218,6 +306,8 @@ impl MunitionSpec {
         kind: MunitionKind::LineProjectile,
         damage: 0.0,
         speed: 0.0,
+        launch_up_speed: 0.0,
+        forward_acceleration: 0.0,
         gravity: 0.0,
         max_range: 0.0,
         lifetime: 0.0,
@@ -232,6 +322,7 @@ impl MunitionSpec {
         cluster_fuse: 0.0,
         cluster_spread: 0.0,
         friendly_fire: false,
+        collision_radius: 0.0,
     };
 }
 
@@ -303,6 +394,7 @@ impl Bounds {
 /// Identity of what a sweep segment reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SweepTarget {
+    /// Zero denotes a combat placement. In that case block is its entity GUID.
     pub player: u64,
     pub team: u32,
     pub block: u64,
@@ -323,6 +415,73 @@ pub struct SweepHit {
 pub trait SceneSweep {
     /// First blocking hit along `from -> to`.
     fn sweep(&self, from: Vec3, to: Vec3) -> Option<SweepHit>;
+
+    /// Only persistent line emitters opt into a terrain rebound.
+    fn line_restitution(&self) -> Option<f32> {
+        None
+    }
+
+    /// Grenades roll on temporary combat construction just as on terrain.
+    fn sweep_grenade(&self, from: Vec3, to: Vec3, radius: f32) -> Option<SweepHit> {
+        self.sweep_sphere(from, to, radius)
+    }
+
+    /// A non-damageable creative vehicle can start the terrain fuse.
+    fn grenade_bounces_on(&self, _target: SweepTarget) -> bool {
+        false
+    }
+
+    /// Sweep a ball and return the sphere centre at first contact. The
+    /// native grenade collider is a type-0 body with a six-unit radius, so its
+    /// centre must stop one radius above a floor instead of reaching the mesh
+    /// plane. The sampled directions cover the sphere surface while retaining
+    /// the scene's own hit identity and normal.
+    fn sweep_sphere(&self, from: Vec3, to: Vec3, radius: f32) -> Option<SweepHit> {
+        if !radius.is_finite() || radius <= EPSILON {
+            return self.sweep(from, to);
+        }
+        let segment = sub(to, from);
+        let segment_length = length(segment);
+        let direction = normalized(segment)?;
+        let mut best: Option<SweepHit> = None;
+        for x in -1..=1 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    if x == 0 && y == 0 && z == 0 {
+                        continue;
+                    }
+                    let length = ((x * x + y * y + z * z) as f32).sqrt();
+                    let offset = [
+                        x as f32 / length * radius,
+                        y as f32 / length * radius,
+                        z as f32 / length * radius,
+                    ];
+                    let Some(hit) = self.sweep(add(from, offset), add(to, offset)) else {
+                        continue;
+                    };
+                    let center = sub(hit.point, offset);
+                    let distance = dot(sub(center, from), direction).clamp(0.0, segment_length);
+                    if best
+                        .as_ref()
+                        .is_none_or(|current| distance < current.distance)
+                    {
+                        best = Some(SweepHit {
+                            distance,
+                            point: center,
+                            normal: hit.normal,
+                            target: hit.target,
+                        });
+                    }
+                }
+            }
+        }
+        best.or_else(|| {
+            self.sweep(from, to).map(|mut hit| {
+                hit.point = add(hit.point, scale(hit.normal, radius));
+                hit
+            })
+        })
+    }
 
     /// Highest solid surface below `at`, if the scene models ground.
     fn ground_height(&self, _at: Vec3) -> Option<f32> {
@@ -374,11 +533,18 @@ pub enum MunitionEvent {
         origin: MunitionOrigin,
         point: Vec3,
     },
-    /// Direct contact. `target` is `None` for world geometry.
+    /// Direct contact, or a grenade's terminal world detonation.
+    /// `target` is `None` for world geometry.
     Collision {
         id: MunitionId,
         origin: MunitionOrigin,
         point: Vec3,
+        /// Body centre at termination. A direct contact lies on its surface.
+        center: Vec3,
+        /// Terrain hit retained by the delayed explosion action.
+        first_contact: Option<Vec3>,
+        /// Presentation only. A previous bounce cannot become a direct hit.
+        first_target: Option<SweepTarget>,
         normal: Vec3,
         target: Option<SweepTarget>,
         damage: f32,
@@ -453,6 +619,8 @@ pub struct MunitionSnapshot {
     pub origin: MunitionOrigin,
     pub position: Vec3,
     pub velocity: Vec3,
+    pub rotation: [f32; 4],
+    pub angular_velocity: Vec3,
     pub age: f32,
     pub armed: bool,
     pub lock: Option<u64>,
@@ -466,15 +634,31 @@ struct LiveMunition {
     launch_position: Vec3,
     position: Vec3,
     velocity: Vec3,
+    rotation: [f32; 4],
+    angular_velocity: Vec3,
     age: f32,
     travelled: f32,
     armed: bool,
     lock: Option<u64>,
+    grenade_contact: Option<GrenadeContact>,
+    quiet_seconds: f32,
+    support_normal: Option<Vec3>,
+    second_support: Option<Vec3>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GrenadeContact {
+    point: Vec3,
+    target: Option<SweepTarget>,
+    normal: Vec3,
+    detonate_at: f32,
 }
 
 impl LiveMunition {
     fn accepts(&self, target: &SweepTarget) -> bool {
-        self.spec.friendly_fire || target.team != self.origin.team
+        // A solid building blocks both teams. The room checks its owner
+        // separately before spending any construction HP.
+        target.player == 0 || self.spec.friendly_fire || target.team != self.origin.team
     }
 }
 
@@ -518,6 +702,8 @@ impl MunitionEngine {
             origin: munition.origin,
             position: munition.position,
             velocity: munition.velocity,
+            rotation: munition.rotation,
+            angular_velocity: munition.angular_velocity,
             age: munition.age,
             armed: munition.armed,
             lock: munition.lock,
@@ -538,11 +724,16 @@ impl MunitionEngine {
         if !finite(position) {
             return Err(MunitionError::InvalidPosition);
         }
-        let velocity = if spec.kind.moves() {
+        let (velocity, rotation) = if spec.kind.moves() {
             let direction = normalized(aim).ok_or(MunitionError::InvalidAim)?;
-            scale(direction, spec.speed)
+            let mut velocity = scale(direction, spec.speed);
+            velocity[1] += spec.launch_up_speed;
+            (
+                velocity,
+                crate::arena::volley::player_emitter_rotation(direction),
+            )
         } else {
-            [0.0; 3]
+            ([0.0; 3], [0.0, 0.0, 0.0, 1.0])
         };
         let id = self.next_id;
         self.next_id += 1;
@@ -559,10 +750,16 @@ impl MunitionEngine {
             launch_position: position,
             position,
             velocity,
+            rotation,
+            angular_velocity: [0.0; 3],
             age: 0.0,
             travelled: 0.0,
             armed: false,
             lock,
+            grenade_contact: None,
+            quiet_seconds: 0.0,
+            support_normal: None,
+            second_support: None,
         });
         Ok((id, event))
     }
@@ -661,6 +858,9 @@ impl MunitionEngine {
         spawned: &mut Vec<LiveMunition>,
     ) -> bool {
         munition.age += dt;
+        if munition.spec.kind == MunitionKind::Grenade {
+            return Self::advance_grenade(munition, dt, scene, events);
+        }
         if munition.spec.lifetime > 0.0 && munition.age > munition.spec.lifetime {
             events.push(MunitionEvent::Expired {
                 id: munition.id,
@@ -669,7 +869,6 @@ impl MunitionEngine {
             });
             return false;
         }
-
         if munition.spec.kind == MunitionKind::Mine {
             return Self::advance_mine(munition, scene, events);
         }
@@ -684,19 +883,22 @@ impl MunitionEngine {
             )
         {
             let steered = steer(heading, desired, munition.spec.turn_rate * dt);
-            munition.velocity = scale(steered, munition.spec.speed);
+            let speed = munition.spec.speed + munition.spec.forward_acceleration * munition.age;
+            munition.velocity = scale(steered, speed);
+        } else if munition.spec.kind == MunitionKind::Missile
+            && munition.spec.forward_acceleration > 0.0
+            && let Some(heading) = normalized(munition.velocity)
+        {
+            munition.velocity = add(munition.velocity, scale(heading, munition.spec.forward_acceleration * dt));
         }
 
         if munition.spec.gravity > 0.0 {
             munition.velocity[1] -= munition.spec.gravity * dt;
         }
-        if munition.spec.kind == MunitionKind::Grenade {
-            const GRENADE_VELOCITY_RETENTION: f32 = 0.98;
-            let reference_steps = dt * crate::arena::SCENE_PHYSICS_HZ as f32;
-            munition.velocity = scale(
-                munition.velocity,
-                GRENADE_VELOCITY_RETENTION.powf(reference_steps),
-            );
+        if matches!(munition.spec.kind, MunitionKind::LineProjectile | MunitionKind::MortarArc)
+            && munition.spec.drag > 0.0
+        {
+            munition.velocity = scale(munition.velocity, (1.0 - munition.spec.drag * dt).max(0.0));
         }
         let from = munition.position;
         let to = add(from, scale(munition.velocity, dt));
@@ -717,17 +919,47 @@ impl MunitionEngine {
             return false;
         }
 
-        if let Some(hit) = scene.sweep(from, to) {
+        let sphere_radius = if munition.spec.collision_radius.is_finite() {
+            munition.spec.collision_radius.max(0.0)
+        } else {
+            0.0
+        };
+        let hit = if sphere_radius > 0.0 {
+            scene.sweep_sphere(from, to, sphere_radius)
+        } else {
+            scene.sweep(from, to)
+        };
+        if let Some(hit) = hit {
             let friendly = hit
                 .target
                 .as_ref()
                 .is_some_and(|target| !munition.accepts(target));
             if !friendly {
                 let point = hit.point;
+                if hit.target.is_none() && munition.spec.kind == MunitionKind::LineProjectile
+                    && let Some(restitution) = scene.line_restitution()
+                {
+                    let speed = dot(munition.velocity, hit.normal);
+                    munition.velocity = sub(munition.velocity,
+                        scale(hit.normal, (1.0 + restitution) * speed.min(0.0)));
+                    munition.position = add(point, scale(hit.normal, 0.01));
+                    munition.travelled -= (travelled - hit.distance).max(0.0);
+                    return true;
+                }
+                // A swept sphere reports its centre, while damage and landing
+                // actions use the point on the surface.
+                let contact = if sphere_radius > 0.0 {
+                    sub(point, scale(hit.normal, sphere_radius))
+                } else {
+                    point
+                };
                 events.push(MunitionEvent::Collision {
                     id: munition.id,
                     origin: munition.origin,
-                    point,
+                    point: contact,
+                    center: point,
+                    first_contact: None,
+                    first_target: None,
                     normal: hit.normal,
                     target: hit.target,
                     damage: munition.spec.damage,
@@ -738,7 +970,7 @@ impl MunitionEngine {
                     events.push(MunitionEvent::Landed {
                         id: munition.id,
                         origin: munition.origin,
-                        point,
+                        point: contact,
                     });
                 }
                 // A straight projectile only has an area effect when its
@@ -746,29 +978,34 @@ impl MunitionEngine {
                 if munition.spec.kind != MunitionKind::LineProjectile
                     || munition.spec.blast_radius > 0.0
                 {
-                    Self::explode(munition, point, events);
+                    Self::explode(munition, contact, events);
                 }
                 return false;
             }
         } else if munition.spec.gravity > 0.0
             && let Some(ground) = scene.ground_height(to)
-            && to[1] <= ground
-            && from[1] > ground
+            && to[1] <= ground + sphere_radius
+            && from[1] > ground + sphere_radius
         {
             let span = from[1] - to[1];
             let ratio = if span.abs() > EPSILON {
-                ((from[1] - ground) / span).clamp(0.0, 1.0)
+                ((from[1] - ground - sphere_radius) / span).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let point = [lerp(from, to, ratio)[0], ground, lerp(from, to, ratio)[2]];
+            let point = [
+                lerp(from, to, ratio)[0],
+                ground + sphere_radius,
+                lerp(from, to, ratio)[2],
+            ];
             munition.position = point;
+            let contact = [point[0], ground, point[2]];
             events.push(MunitionEvent::Landed {
                 id: munition.id,
                 origin: munition.origin,
-                point,
+                point: contact,
             });
-            Self::explode(munition, point, events);
+            Self::explode(munition, contact, events);
             return false;
         }
 
@@ -784,15 +1021,7 @@ impl MunitionEngine {
             return false;
         }
 
-        let range_distance = if munition.spec.kind == MunitionKind::Grenade {
-            let shooter = scene
-                .shooter_position(munition.origin.owner)
-                .unwrap_or(munition.launch_position);
-            (to[0] - shooter[0]).hypot(to[2] - shooter[2])
-        } else {
-            munition.travelled
-        };
-        if munition.spec.max_range > 0.0 && range_distance > munition.spec.max_range {
+        if munition.spec.max_range > 0.0 && munition.travelled > munition.spec.max_range {
             events.push(MunitionEvent::OutOfRange {
                 id: munition.id,
                 origin: munition.origin,
@@ -831,6 +1060,274 @@ impl MunitionEngine {
         let point = munition.position;
         Self::explode(munition, point, events);
         false
+    }
+
+    fn advance_grenade(
+        munition: &mut LiveMunition,
+        dt: f32,
+        scene: &dyn SceneSweep,
+        events: &mut Vec<MunitionEvent>,
+    ) -> bool {
+        let before_gravity = munition.velocity;
+        munition.velocity[1] -= munition.spec.gravity * dt;
+        let retention = 0.98_f32.powf(dt * crate::arena::SCENE_PHYSICS_HZ as f32);
+        munition.velocity = scale(munition.velocity, retention);
+        munition.angular_velocity = scale(munition.angular_velocity, retention);
+        let spin = length(munition.angular_velocity);
+        if spin > GRENADE_PRE_SOLVE_SPIN {
+            munition.angular_velocity = scale(munition.angular_velocity, GRENADE_PRE_SOLVE_SPIN / spin);
+        }
+        let radius = munition.spec.collision_radius.max(0.0);
+        let previous = munition.support_normal.take();
+        let other = munition.second_support.take();
+        let mut first_discrete = false;
+        // Resting contact consumes only the normal part of a step. Sweep the
+        // remaining tangent displacement too, so rolling cannot skip a tank.
+        let incoming = munition.velocity;
+        let spin_before_contact = munition.angular_velocity;
+        let mut first_plane = None;
+        for pass in 0..3 {
+            let from = munition.position;
+            let travel = scale(munition.velocity, dt);
+            let to = add(from, travel);
+            let hit = scene.sweep_grenade(from, to, radius).or_else(|| {
+                let floor = scene.ground_height(to)? + radius;
+                if from[1] <= floor || to[1] > floor {
+                    return None;
+                }
+                let fraction = (from[1] - floor) / (from[1] - to[1]);
+                Some(SweepHit {
+                    distance: length(travel) * fraction,
+                    point: lerp(from, to, fraction),
+                    normal: [0.0, 1.0, 0.0],
+                    target: None,
+                })
+            });
+            let Some(hit) = hit else {
+                munition.position = to;
+                break;
+            };
+            if let Some(target) = hit.target.filter(|t| !scene.grenade_bounces_on(*t)) {
+                if !munition.accepts(&target) {
+                    munition.position = to;
+                    break;
+                }
+                let point = sub(hit.point, scale(hit.normal, radius));
+                events.push(MunitionEvent::Collision {
+                    id: munition.id,
+                    origin: munition.origin,
+                    point,
+                    center: hit.point,
+                    first_contact: None,
+                    first_target: None,
+                    normal: hit.normal,
+                    target: Some(target),
+                    damage: munition.spec.damage,
+                });
+                Self::explode(munition, point, events);
+                return false;
+            }
+            let gap = dot(sub(from, hit.point), hit.normal);
+            // A resting sphere can touch both faces of a trough. Solve both
+            // constraints from the same pre-contact velocity, then sweep the
+            // remaining step along their intersection for walls and vehicles.
+            let building = hit.target.is_some_and(|target| target.player == 0);
+            // BUILD_BLOCK is not in the persist_4100 action group. In the
+            // editor a grenade stopped at y=126 on a removable block. By
+            // frame 266682 it was falling. The fuse began near y=96.
+            if !building && munition.grenade_contact.is_none() {
+                first_discrete = pass == 0 && gap.abs() <= GRENADE_CONTACT_SLOP;
+                munition.grenade_contact = Some(GrenadeContact {
+                    point: hit.point,
+                    target: hit.target,
+                    normal: hit.normal,
+                    detonate_at: munition.age + GRENADE_TERRAIN_FUSE,
+                });
+            }
+            if pass == 1 && (hit.target.is_none() || building) && gap.abs() <= GRENADE_CONTACT_SLOP
+                && dot(before_gravity, hit.normal).abs() <= munition.spec.gravity * dt
+                && let Some(first) = first_plane
+                && let Some((velocity, spin, correction)) = groove_roll(
+                    first, hit.normal, incoming, spin_before_contact, radius, gap,
+                )
+            {
+                munition.position = add(from, correction);
+                munition.second_support = Some(hit.normal);
+                munition.velocity = velocity;
+                munition.angular_velocity = spin;
+                continue;
+            }
+            let discrete = pass == 0 && gap.abs() <= GRENADE_CONTACT_SLOP;
+            // Either face can be selected first on the next sphere sweep.
+            let supported = discrete && [previous, other].into_iter().flatten()
+                .any(|n| dot(n, hit.normal) > 0.99);
+            if supported && (hit.target.is_none() || building) {
+                first_plane = Some(hit.normal);
+            }
+            Self::bounce_grenade(munition, hit, supported, discrete);
+            if !discrete {
+                break;
+            }
+            // A pre-existing contact is solved before motion. Replay the
+            // full step from the supported centre with the resulting velocity.
+            let correction = GRENADE_CONTACT_OFFSET - gap;
+            munition.position = add(from, scale(hit.normal, if supported {
+                correction
+            } else {
+                correction.max(0.0)
+            }));
+            if length(munition.velocity) <= EPSILON {
+                break;
+            }
+        }
+        // A discrete contact changes spin before this step's motion. Integrate
+        // exactly once after both sweeps, using the same spin as the rolling
+        // sphere rather than the capped pre-contact angular velocity.
+        munition.rotation = integrate_rotation(munition.rotation, munition.angular_velocity, dt);
+        // Continue doing the support sweep even while stationary. The native
+        // round at 266661 stopped, lost its floor and fell again at 266682.
+        {
+            let flat_support = previous.is_some_and(|n| n[1] > 0.99999)
+                && munition.support_normal.is_some_and(|n| n[1] > 0.99999);
+            let spin = munition.angular_velocity;
+            let energy_x2 = dot(munition.velocity, munition.velocity)
+                + GRENADE_SPHERE_INERTIA * radius * radius * dot(spin, spin);
+            if flat_support && munition.velocity[1].abs() < 0.08 && energy_x2 < GRENADE_REST_ENERGY_X2 {
+                munition.quiet_seconds += dt;
+                if munition.quiet_seconds >= GRENADE_REST_DELAY {
+                    munition.velocity = [0.0; 3];
+                    munition.angular_velocity = [0.0; 3];
+                }
+            } else {
+                munition.quiet_seconds = 0.0;
+            }
+        }
+        let point = munition.position;
+        if first_discrete && let Some(contact) = &mut munition.grenade_contact {
+            contact.point = point;
+        }
+        if scene.bounds().is_some_and(|bounds| !bounds.contains(point)) {
+            events.push(MunitionEvent::OutOfRange {
+                id: munition.id,
+                origin: munition.origin,
+                point,
+                reason: OutOfRange::OutsideBounds,
+            });
+            return false;
+        }
+        // Use a small fraction of a step to absorb accumulation error at 30 Hz.
+        let now = munition.age + dt * 0.001;
+        // Once persist_4100 starts, its 90 ticks replace the flight timeout.
+        // Five editor rounds reached the lower surface late and lived 11–12 s.
+        let due = match munition.grenade_contact {
+            Some(hit) => now >= hit.detonate_at,
+            None => munition.spec.lifetime > 0.0 && now >= munition.spec.lifetime,
+        };
+        if due {
+            Self::detonate_grenade(munition, events);
+            events.push(MunitionEvent::Expired {
+                id: munition.id,
+                origin: munition.origin,
+                point,
+            });
+            return false;
+        }
+        let shooter = scene.shooter_position(munition.origin.owner)
+            .unwrap_or(munition.launch_position);
+        let range = (point[0] - shooter[0]).hypot(point[2] - shooter[2]);
+        if munition.spec.max_range > 0.0 && range > munition.spec.max_range {
+            Self::detonate_grenade(munition, events);
+            events.push(MunitionEvent::OutOfRange {
+                id: munition.id,
+                origin: munition.origin,
+                point,
+                reason: OutOfRange::MaxRange,
+            });
+            return false;
+        }
+        true
+    }
+
+    fn bounce_grenade(
+        munition: &mut LiveMunition,
+        hit: SweepHit,
+        persistent_contact: bool,
+        discrete: bool,
+    ) {
+        let SweepHit { point, normal, .. } = hit;
+        munition.support_normal = Some(normal);
+        let normal_speed = dot(munition.velocity, normal);
+        // A persistent Bullet contact supplies the normal reaction that
+        // cancels gravity. Reapplying restitution every tick would make an
+        // already rolling grenade chatter above the surface.
+        let normal_impulse = if persistent_contact {
+            -normal_speed
+        } else {
+            -(1.0 + GRENADE_WORLD_RESTITUTION) * normal_speed
+        };
+        munition.velocity = add(munition.velocity, scale(normal, normal_impulse));
+        let radius = munition.spec.collision_radius;
+        // A swept contact truncates the step and preserves tangent speed.
+        // A discrete contact also exchanges linear and angular momentum.
+        if discrete && radius.is_finite() && radius > 0.0 {
+            // Sphere contact point is at -normal * radius. Convert the
+            // tangential slip velocity into a Coulomb friction impulse, then
+            // apply the corresponding angular impulse so sliding transitions
+            // to rolling instead of snapping to rolling speed instantly.
+            let contact_arm = scale(normal, -radius);
+            let contact_velocity = add(
+                munition.velocity,
+                cross(munition.angular_velocity, contact_arm),
+            );
+            let normal_part = scale(normal, dot(contact_velocity, normal));
+            let tangent_velocity = sub(contact_velocity, normal_part);
+            let slip_speed = length(tangent_velocity);
+            if slip_speed > EPSILON && normal_impulse > 0.0 {
+                let tangent = scale(tangent_velocity, -1.0 / slip_speed);
+                // Solid sphere effective mass along a tangent: 1/m + R^2/I.
+                let effective_mass = 1.0 + 1.0 / GRENADE_SPHERE_INERTIA;
+                let impulse_to_stick = slip_speed / effective_mass;
+                let static_limit = GRENADE_STATIC_FRICTION * normal_impulse;
+                // On a supported sphere the recorded motion is no-slip:
+                // v' = (0.98 v + 0.4 R min(0.98 w, 7)) / 1.4.
+                let friction_impulse = if persistent_contact || impulse_to_stick <= static_limit {
+                    impulse_to_stick
+                } else {
+                    (GRENADE_DYNAMIC_FRICTION * normal_impulse).min(impulse_to_stick)
+                };
+                let impulse = scale(tangent, friction_impulse);
+                munition.velocity = add(munition.velocity, impulse);
+                let angular_impulse = cross(contact_arm, impulse);
+                munition.angular_velocity = add(
+                    munition.angular_velocity,
+                    scale(
+                        angular_impulse,
+                        1.0 / (GRENADE_SPHERE_INERTIA * radius * radius),
+                    ),
+                );
+            }
+        }
+        // Start the next sweep just outside the surface, rather than hitting
+        // the same triangle again at distance zero.
+        munition.position = add(point, scale(normal, GRENADE_CONTACT_OFFSET));
+    }
+
+    fn detonate_grenade(munition: &LiveMunition, events: &mut Vec<MunitionEvent>) {
+        let normal = munition.grenade_contact.map_or([0.0, 1.0, 0.0], |hit| hit.normal);
+        // The room already resolves this terminal action, including impact
+        // presentation, falloff and exactly-once emitter deletion.
+        events.push(MunitionEvent::Collision {
+            id: munition.id,
+            origin: munition.origin,
+            point: munition.position,
+            center: munition.position,
+            first_contact: munition.grenade_contact.map(|hit| hit.point),
+            first_target: munition.grenade_contact.and_then(|hit| hit.target),
+            normal,
+            target: None,
+            damage: munition.spec.damage,
+        });
+        Self::explode(munition, munition.position, events);
     }
 
     fn explode(munition: &LiveMunition, point: Vec3, events: &mut Vec<MunitionEvent>) {
@@ -887,15 +1384,59 @@ impl MunitionEngine {
                 launch_position: position,
                 position,
                 velocity: scale(velocity, munition.spec.speed),
+                rotation: crate::arena::volley::player_emitter_rotation(velocity),
+                angular_velocity: [0.0; 3],
                 age: 0.0,
                 travelled: 0.0,
                 armed: false,
                 lock: munition.lock,
+                grenade_contact: None,
+                quiet_seconds: 0.0,
+                support_normal: None,
+                second_support: None,
             });
             children.push(id);
         }
         children
     }
+}
+
+/// Two simultaneous no-slip constraints leave one translational degree of
+/// freedom. Spin is parallel to the difference of the normals. The moment
+/// of inertia still uses the full sphere radius, not the shorter lever arm.
+fn groove_roll(
+    first: Vec3,
+    second: Vec3,
+    velocity: Vec3,
+    spin: Vec3,
+    radius: f32,
+    gap: f32,
+) -> Option<(Vec3, Vec3, Vec3)> {
+    let cosine = dot(first, second);
+    if first[1] <= 0.0 || second[1] <= 0.0 || cosine.abs() >= 0.99 || radius <= 0.0 {
+        return None;
+    }
+    // Both planes must carry weight. A convex seam, or a ball crossing a
+    // ramp sideways, must not get pulled into a fictitious channel.
+    let load_a = first[1] - cosine * second[1];
+    let load_b = second[1] - cosine * first[1];
+    let a = dot(first, velocity);
+    let b = dot(second, velocity);
+    if load_a <= 0.0 || load_b <= 0.0 || a >= cosine * b || b >= cosine * a {
+        return None;
+    }
+    let tangent = normalized(cross(first, second))?;
+    let bisector = normalized(add(first, second))?;
+    let axis = cross(bisector, tangent);
+    let lever = radius * dot(first, bisector);
+    let ratio = GRENADE_SPHERE_INERTIA * (radius / lever).powi(2);
+    let speed = (dot(velocity, tangent) + ratio * lever * dot(spin, axis)) / (1.0 + ratio);
+    // Maintain clearance from the second face without leaving the first.
+    let correction = scale(
+        sub(second, scale(first, cosine)),
+        (GRENADE_CONTACT_OFFSET - gap) / (1.0 - cosine * cosine),
+    );
+    Some((scale(tangent, speed), scale(axis, speed / lever), correction))
 }
 
 fn validate_spec(spec: &MunitionSpec) -> Result<(), MunitionError> {
@@ -904,10 +1445,13 @@ fn validate_spec(spec: &MunitionSpec) -> Result<(), MunitionError> {
     }
     for (name, value) in [
         ("speed", spec.speed),
+        ("launch_up_speed", spec.launch_up_speed),
+        ("forward_acceleration", spec.forward_acceleration),
         ("gravity", spec.gravity),
         ("max_range", spec.max_range),
         ("lifetime", spec.lifetime),
         ("blast_radius", spec.blast_radius),
+        ("collision_radius", spec.collision_radius),
         ("arm_delay", spec.arm_delay),
         ("trigger_radius", spec.trigger_radius),
         ("turn_rate", spec.turn_rate),

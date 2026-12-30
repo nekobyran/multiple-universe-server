@@ -23,6 +23,10 @@ pub(crate) enum Request {
     FeaturesGet,
     ClanGet,
     Clan(crate::clans::GameClanRequest),
+    GarageCompare {
+        first: u32,
+        second: u32,
+    },
     DuelInvite {
         target: u64,
     },
@@ -41,6 +45,17 @@ pub(crate) enum Request {
         accept: bool,
         vote_id: u64,
     },
+    RoomMute {
+        target: u64,
+        duration: u32,
+    },
+    RoomPasswordSet {
+        password: String,
+    },
+    RoomPasswordAuth {
+        room_id: u64,
+        password: String,
+    },
 }
 
 /// None is an ordinary Game2002 report and must follow the existing path.
@@ -50,6 +65,16 @@ pub(crate) fn parse_request(text: &str) -> Option<Result<Request, &'static str>>
     if value.get("scope").and_then(Value::as_str) != Some(SCOPE) {
         return None;
     }
+    let blueprint_id = |key: &str| -> Result<u32, &'static str> {
+        let id = value
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or("蓝图编号无效")?;
+        u32::try_from(id)
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or("蓝图编号无效")
+    };
     let target = || -> Result<u64, &'static str> {
         let text = value
             .get("target_guid")
@@ -83,9 +108,27 @@ pub(crate) fn parse_request(text: &str) -> Option<Result<Request, &'static str>>
             .filter(|id| *id > 0)
             .ok_or("投票编号无效")
     };
+    let password = |allow_empty: bool| -> Result<String, &'static str> {
+        let text = value.get("password").and_then(Value::as_str)
+            .ok_or("房间密码无效")?;
+        if (!allow_empty && text.is_empty()) || text.chars().count() > 32
+            || text.chars().any(char::is_control) {
+            return Err("房间密码需为 0-32 个字");
+        }
+        Ok(text.to_owned())
+    };
+    let room_id = || -> Result<u64, &'static str> {
+        value.get("room_id").and_then(Value::as_str)
+            .and_then(|text| text.parse::<u64>().ok())
+            .filter(|id| *id > 100_000)
+            .ok_or("房间编号无效")
+    };
     Some(match value.get("op").and_then(Value::as_str) {
         Some("features_get") => Ok(Request::FeaturesGet),
         Some("clan_get") => Ok(Request::ClanGet),
+        Some("garage_compare") => blueprint_id("first_id").and_then(|first| {
+            blueprint_id("second_id").map(|second| Request::GarageCompare { first, second })
+        }),
         Some(op) if op.starts_with("clan_") => {
             crate::clans::parse_game_request(&value).map(Request::Clan)
         }
@@ -103,6 +146,24 @@ pub(crate) fn parse_request(text: &str) -> Option<Result<Request, &'static str>>
                 })
             })
         }),
+        Some("room_mute") => target().map(|target| Request::RoomMute {
+            target,
+            duration: value
+                .get("duration")
+                .and_then(Value::as_u64)
+                .unwrap_or(600)
+                .clamp(1, 600) as u32,
+        }),
+        Some("room_password_set") => {
+            password(true).map(|password| Request::RoomPasswordSet { password })
+        }
+        Some("room_password_auth") => {
+            room_id().and_then(|room_id| {
+                password(false).map(|password| Request::RoomPasswordAuth {
+                    room_id, password,
+                })
+            })
+        }
         _ => Err("不支持的请求"),
     })
 }
@@ -274,6 +335,9 @@ impl PrivateActions {
         clan: Option<Value>,
         now: Instant,
     ) -> ActionOutput {
+        if matches!(&request, Request::GarageCompare { .. }) {
+            return error(actor, "车库对比不可在房间操作中使用");
+        }
         if request == Request::FeaturesGet {
             return self.feature_reply(actor, room, features);
         }
@@ -285,11 +349,20 @@ impl PrivateActions {
             output.push(actor, json!({"event": "clan_snapshot", "clan": clan}));
             return output;
         }
+        if matches!(
+            &request,
+            Request::RoomMute { .. }
+                | Request::RoomPasswordSet { .. }
+                | Request::RoomPasswordAuth { .. }
+        ) {
+            return error(actor, "房间操作请求处理失败");
+        }
         let enabled = match &request {
             Request::DuelInvite { .. } | Request::DuelAnswer { .. } | Request::DuelStop { .. } => {
                 features.duels
             }
             Request::VoteKick { .. } | Request::VoteCast { .. } => features.vote_kick,
+            Request::GarageCompare { .. } => false,
             _ => false,
         };
         if !enabled {

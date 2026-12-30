@@ -3,7 +3,7 @@
 //!
 //! Groups are a new feature on top of the original game (requirement 22). The
 //! backend stores them; the game client only sees a message when the live
-                                                                                 //! `queued` and never claims the message was delivered.
+                                                                                  //! `queued` and never claims the message was delivered.
 
 // Axum handlers return `Response` on error; the size is the framework type.
 #![allow(clippy::result_large_err)]

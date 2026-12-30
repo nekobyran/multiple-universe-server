@@ -1,5 +1,8 @@
 //! One-use registration invitations, separate from the login allow-list.
 
+#[path = "login_codes.rs"]
+pub(crate) mod login_codes;
+
 use std::sync::Arc;
 
 use axum::extract::rejection::QueryRejection;
@@ -27,7 +30,8 @@ pub(crate) fn ensure_schema(connection: &Connection) -> rusqlite::Result<()> {
             used_by INTEGER,
             revoked_at INTEGER
         );",
-    )
+    )?;
+    login_codes::ensure_schema(connection)
 }
 
 /// A database predating admin settings retains the existing open-registration default.
@@ -96,6 +100,7 @@ pub(crate) fn router() -> Router<Arc<AdminState>> {
     Router::new()
         .route("/admin/registration-invites", get(list).post(issue))
         .route("/admin/registration-invites/{id}", axum::routing::delete(revoke))
+        .merge(login_codes::router())
 }
 
 async fn list(

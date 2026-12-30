@@ -1,6 +1,6 @@
 //! Local player persistence backed by SQLite.
 //!
-                                                                             //! local identity base only. It must not accept official SDK credentials and
+                                                                              //! local identity base only. It must not accept official SDK credentials and
 //! must never authenticate unconditionally. Session tickets live in a separate
 //! follow-up (`SessionStore`), not here.
 //!
@@ -17,6 +17,9 @@ use crate::entitlements::AccountInventory;
 use argon2::password_hash::{PasswordHash, PasswordHasher, SaltString};
 use argon2::{Argon2, PasswordVerifier};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+#[path = "party_selections.rs"]
+mod party_selections;
 
 /// Type ids the garage editor palette accepts: vehicle modules plus the
 /// contract's placeable block set, de-duplicated because a few ids appear in
@@ -35,6 +38,13 @@ pub fn module_catalog_ids(inventory: &AccountInventory, catalog: &Catalog) -> Ve
         }
     }
     ids.into_iter().collect()
+}
+
+/// Initial native inventory sync precedes extension capability negotiation.
+pub fn original_module_catalog_ids(inventory: &AccountInventory, catalog: &Catalog) -> Vec<u32> {
+    module_catalog_ids(inventory, catalog).into_iter()
+        .filter(|id| !matches!(*id, 61001..=61003))
+        .collect()
 }
 
 /// `info_block.is_visible_by_gametype` exclusions for the two creative
@@ -628,6 +638,9 @@ impl From<crate::fields::FieldError> for PlayerStoreError {
     }
 }
 
+#[path = "players_career.rs"]
+pub(crate) mod career;
+
 /// SQLite-backed local player store.
 pub struct PlayerStore {
     connection: Connection,
@@ -635,7 +648,7 @@ pub struct PlayerStore {
     clan_schema_ready: bool,
 }
 
-                                                              fn qq_number(email: &str) -> Option<&str> {
+                                                               fn qq_number(email: &str) -> Option<&str> {
     let (number, domain) = email.split_once('@')?;
     let valid = domain == "qq.com"
         && (5..=11).contains(&number.len())
@@ -796,6 +809,10 @@ impl PlayerStore {
         &mut self.connection
     }
 
+    pub(crate) fn server_rules(&self) -> rusqlite::Result<crate::server_rules::Rules> {
+        crate::server_rules::Rules::read(&self.connection)
+    }
+
     pub(crate) fn community_unread_counts(
         &self,
         player: PlayerId,
@@ -865,6 +882,18 @@ impl PlayerStore {
                  created_at INTEGER NOT NULL DEFAULT 0,
                  last_login_at INTEGER,
                  play_seconds INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS player_career_rounds (
+                 player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+                 season INTEGER NOT NULL,
+                 room INTEGER NOT NULL,
+                 start_ms INTEGER NOT NULL,
+                 mode INTEGER NOT NULL,
+                 seconds REAL NOT NULL,
+                 kills INTEGER NOT NULL,
+                 deaths INTEGER NOT NULL,
+                 streak INTEGER NOT NULL,
+                 PRIMARY KEY(player_id,season,room,start_ms)
              );
              CREATE TABLE IF NOT EXISTS player_devices (
                  player_id  INTEGER NOT NULL,
@@ -1008,6 +1037,12 @@ impl PlayerStore {
                  created_at        INTEGER NOT NULL,
                  updated_at        INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS party_team_selections (
+                 party_id INTEGER NOT NULL REFERENCES party_editors(party_id) ON DELETE CASCADE,
+                 team_id INTEGER NOT NULL,
+                 blueprint_ids TEXT NOT NULL,
+                 PRIMARY KEY (party_id, team_id)
+             );
              CREATE INDEX IF NOT EXISTS party_editors_by_owner
                  ON party_editors (owner_player_id, updated_at);",
             )
@@ -1039,8 +1074,16 @@ impl PlayerStore {
         connection
             .execute(
                 "UPDATE player_blueprints
-                SET garage_mode = CASE WHEN blueprint_id = 0 THEN 3 ELSE blueprint_id / 100 END
-              WHERE garage_mode <> CASE WHEN blueprint_id = 0 THEN 3 ELSE blueprint_id / 100 END",
+                SET garage_mode = CASE
+                    WHEN blueprint_id BETWEEN 10200 AND 10220 THEN 2
+                    WHEN blueprint_id = 0 THEN 3
+                    ELSE blueprint_id / 100
+                END
+              WHERE garage_mode <> CASE
+                    WHEN blueprint_id BETWEEN 10200 AND 10220 THEN 2
+                    WHEN blueprint_id = 0 THEN 3
+                    ELSE blueprint_id / 100
+                END",
                 [],
             )
             .map_err(|error| PlayerStoreError::Initialize("store_blueprint_update", error))?;
@@ -1181,7 +1224,7 @@ impl PlayerStore {
         // The editor palette is filled by Game423 only. Vehicle modules and the
         // contract's placeable block set both belong there, and the same type id
         // may appear in both lists, so keep one entry per id.
-        let blocks = module_catalog_ids(&inventory, catalog);
+        let blocks = original_module_catalog_ids(&inventory, catalog);
         let bag: Vec<_> = blocks
             .iter()
             .map(|type_id| crate::trial_messages::ItemAmount {
@@ -1221,6 +1264,19 @@ impl PlayerStore {
                 .collect();
             messages.push(economy_messages::encode_inventory_sync(page, &items)?);
         }
+        messages.push(economy_messages::encode_collection_inventory_ready());
+        let title_ids = if inventory.all_catalog {
+            catalog.titles()
+        } else {
+            &[]
+        };
+        let current_title = inventory
+            .equipped
+            .iter()
+            .find(|(slot, item)| {
+                *slot == 0 && item.kind == ItemKind::Title && title_ids.contains(&item.type_id)
+            })
+            .map_or(0, |(_, item)| item.type_id);
         for (_, item) in inventory.equipped {
             if let Some(body) =
                 economy_messages::encode_profile_item(player.get() as u64, item.type_id, item.kind)
@@ -1228,6 +1284,8 @@ impl PlayerStore {
                 messages.push(body);
             }
         }
+        messages.push(economy_messages::encode_title_data(title_ids)?);
+        messages.push(economy_messages::encode_current_title(current_title));
         messages.push(economy_messages::encode_combat_emoji_set(
             &self.combat_emoji_set(player)?,
         )?);
@@ -1295,7 +1353,23 @@ impl PlayerStore {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut statement = self.connection.prepare("SELECT slot, kind, type_id FROM player_equipped_items WHERE player_id = ?1 ORDER BY slot, kind")?;
+        let equipped = self.equipped_items(player)?;
+        Ok(AccountInventory { all_catalog, owned, equipped })
+    }
+
+    pub(crate) fn profile_creation_time(&self, player: PlayerId) -> Result<i64, PlayerStoreError> {
+        Ok(self.connection.query_row(
+            "SELECT created_at FROM players WHERE id = ?1",
+            params![player.get()], |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn equipped_items(
+        &self, player: PlayerId,
+    ) -> Result<Vec<(u32, CatalogItem)>, PlayerStoreError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT slot, kind, type_id FROM player_equipped_items WHERE player_id = ?1 ORDER BY slot, kind"
+        )?;
         let equipped = statement
             .query_map(params![player.get()], |row| {
                 Ok((
@@ -1307,11 +1381,7 @@ impl PlayerStore {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(AccountInventory {
-            all_catalog,
-            owned,
-            equipped,
-        })
+        Ok(equipped)
     }
 
     pub fn equip_item(
@@ -1341,6 +1411,31 @@ impl PlayerStore {
         self.connection.execute(
             "DELETE FROM player_equipped_items WHERE player_id = ?1 AND slot = ?2 AND kind = ?3",
             params![player.get(), slot, kind.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Display title IDs are not the item IDs stored in the title inventory page.
+    pub fn set_title(
+        &self,
+        player: PlayerId,
+        title_id: u32,
+        catalog: &Catalog,
+    ) -> Result<(), PlayerStoreError> {
+        if title_id == 0 {
+            return self.unequip_item(player, 0, ItemKind::Title);
+        }
+        if !catalog.titles().contains(&title_id) {
+            return Err(PlayerStoreError::UnknownItem);
+        }
+        if !self.account_inventory(player)?.all_catalog {
+            return Err(PlayerStoreError::ItemNotOwned);
+        }
+        self.connection.execute(
+            "INSERT INTO player_equipped_items (player_id, slot, kind, type_id)
+             VALUES (?1, 0, ?2, ?3)
+             ON CONFLICT (player_id, slot, kind) DO UPDATE SET type_id = excluded.type_id",
+            params![player.get(), ItemKind::Title.as_str(), title_id],
         )?;
         Ok(())
     }

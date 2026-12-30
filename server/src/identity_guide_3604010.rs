@@ -191,12 +191,6 @@ where
         .and_then(|list| list[0].as_u64())
         .filter(|guid| *guid != 0)
         .ok_or(GuideLaunchError::InvalidTargetList)?;
-    let selected = extra_kwargs
-        .get("select_barrel")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .filter(|value| *value < 3)
-        .ok_or(GuideLaunchError::InvalidBarrel)?;
     if let Some((&target_ticket, _)) = room
         .members
         .iter()
@@ -248,7 +242,11 @@ where
             .barrels
             .get(block_guid)
             .ok_or(GuideLaunchError::InvalidBarrel)?;
-        if usize::try_from(barrel.selected).ok() != Some(selected)
+        // The installed client sends its choice in 3040. A 3041 that
+        // repeats the selection must agree with the synchronized barrel.
+        if !(0..3).contains(&barrel.selected)
+            || extra_kwargs.get("select_barrel")
+                .is_some_and(|value| value.as_i64() != Some(i64::from(barrel.selected)))
             || barrel.positions.len() != 3
             || barrel.directions.len() != 3
         {
@@ -260,10 +258,32 @@ where
             block,
             &weapon,
             request,
-            guide::PRIVATE_SPEED,
+            guide::NATIVE_SPEED,
         )
         .ok_or(GuideLaunchError::InvalidBarrel)?
     };
+    let create_frame = frames[0].clone();
+    let projectile = projectile_from_emitter(
+        room,
+        emitter,
+        target,
+        create_frame,
+        fallback_geometry,
+        placements,
+        now,
+    )?;
+    Ok((projectile, frames))
+}
+
+fn projectile_from_emitter(
+    room: &mut ArenaRoom,
+    emitter: SkillEmitter,
+    target: u64,
+    create_frame: Vec<u8>,
+    fallback_geometry: &ArenaGeometry,
+    placements: Option<&PlacedSkills>,
+    now: Instant,
+) -> Result<GuideProjectile, GuideLaunchError> {
     let geometry = room.geometry.as_deref().unwrap_or(fallback_geometry);
     let mesh = room
         .munitions
@@ -292,18 +312,43 @@ where
         &scene,
     )
     .map_err(GuideLaunchError::Domain)?;
-    let create_frame = frames[0].clone();
-    Ok((
-        GuideProjectile {
-            origin: emitter.pose.pos,
-            emitter,
-            flight,
-            target,
-            last_tick: now,
-            create_frame,
-        },
-        frames,
-    ))
+    Ok(GuideProjectile {
+        origin: emitter.pose.pos,
+        emitter,
+        flight,
+        target,
+        last_tick: now,
+        create_frame,
+    })
+}
+
+/// Bind one accepted robot shot to the same target-tracking flight used by
+/// player reports. The caller has already checked cooldown, line of sight and
+/// the selected live target.
+pub(crate) fn launch_bot(
+    room: &mut ArenaRoom,
+    emitter: SkillEmitter,
+    target: u64,
+    create_frame: Vec<u8>,
+    fallback_geometry: &ArenaGeometry,
+    placements: Option<&PlacedSkills>,
+    now: Instant,
+) -> Result<GuideProjectile, GuideLaunchError> {
+    if emitter.weapon_type != guide::WEAPON_TYPE
+        || emitter.owner == target
+        || !crate::arena::combat::bomb_plane_flight::alive(room, emitter.owner)
+    {
+        return Err(GuideLaunchError::InvalidOwner);
+    }
+    projectile_from_emitter(
+        room,
+        emitter,
+        target,
+        create_frame,
+        fallback_geometry,
+        placements,
+        now,
+    )
 }
 
 pub(super) fn shield_kind(room: &ArenaRoom, target: SweepTarget) -> GuideContactKind {
@@ -418,12 +463,10 @@ impl IdentityCore {
                             )
                     })
             };
+            let owner = projectile.emitter.owner;
             (
-                online(projectile.emitter.owner)
-                    && crate::arena::combat::bomb_plane_flight::alive(
-                        room,
-                        projectile.emitter.owner,
-                    ),
+                (room.bots.actor(owner).is_some_and(|actor| actor.is_alive()) || online(owner))
+                    && crate::arena::combat::bomb_plane_flight::alive(room, owner),
                 room.bots.actor(projectile.target).is_some() || online(projectile.target),
             )
         };
@@ -497,15 +540,26 @@ impl IdentityCore {
                                                 room_id,
                                             )
                                     });
-                            hit = settle_guide_shield(
-                                room,
-                                &self.config.combat,
-                                &projectile,
-                                target,
-                                flight_time,
-                                now,
-                                target_online,
-                            );
+                            hit = match shield_kind(room, target) {
+                                GuideContactKind::OrdinaryShield => settle_guide_shield(
+                                    room,
+                                    &self.config.combat,
+                                    &projectile,
+                                    target,
+                                    flight_time,
+                                    now,
+                                    target_online,
+                                ),
+                                GuideContactKind::WorldOrHull => settle_guide_hull(
+                                    room,
+                                    &self.config.combat,
+                                    &projectile,
+                                    target,
+                                    now,
+                                    target_online,
+                                ),
+                                GuideContactKind::UltimateShield => None,
+                            };
                         }
                         terminal = Some(EmitterDestroyReason::Hit);
                     }
@@ -561,6 +615,56 @@ impl IdentityCore {
         }
         error.map_or(Ok(()), Err)
     }
+}
+
+fn settle_guide_hull(
+    room: &mut ArenaRoom,
+    catalog: &CombatCatalog,
+    projectile: &GuideProjectile,
+    target: SweepTarget,
+    now: Instant,
+    online: bool,
+) -> Option<(crate::arena::HitOutcome, u64)> {
+    let attacker = projectile.emitter.owner;
+    let hash = u32::try_from(target.block).ok()?;
+    let member = room
+        .members
+        .iter()
+        .find(|(_, member)| member.player.id.get() as u64 == target.player)
+        .map(|(&ticket, _)| ticket);
+    let robot = member.is_none();
+    if !online
+        || !crate::arena::combat::bomb_plane_flight::hostile(
+            room,
+            attacker,
+            target.player,
+            robot,
+            now,
+        )
+        || room.bots.is_protected(target.player)
+        || member.is_some_and(|ticket| {
+            room.members[&ticket]
+                .protected_until
+                .is_some_and(|until| now < until)
+        })
+        || shield_kind(room, target) != GuideContactKind::WorldOrHull
+    {
+        return None;
+    }
+    // 2023-08-17 player table row 14 (追猎 3604010): 100 module / 20 core /
+    // 100 shield / 700 building. Core routing reads `damage_vs_core` from the
+    // same row, so the module value is the whole hull-side input here.
+    let damage = catalog.weapon_damage(guide::WEAPON_TYPE)?.damage_vs_module;
+    let break_core = !room
+        .infinite
+        .as_ref()
+        .is_some_and(|rules| rules.phase() == crate::arena_infinite::ArenaPhase::Running);
+    let outcome = room.resolve_physical_hit(
+        member, crate::arena::combat::hitscan::HitTarget { target: target.player, block_hash: hash },
+        damage, b"damage_3604010", attacker, projectile.origin, break_core, catalog,
+    )?;
+    room.reveal_after_damage(target.player);
+    Some((outcome, attacker))
 }
 
 fn settle_guide_shield(

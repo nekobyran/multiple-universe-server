@@ -56,10 +56,8 @@ pub(crate) fn prepare(
         block,
         EquipmentControl::Player,
     )?;
-    if !matches!(
-        (block.block_type, weapon.weapon_type_id),
-        (1_204_070, 1_204_070) | (2_013_030, 2_013_030)
-    ) || weapon.config.component() != Some("skill_bomb_plane")
+    if !super::bomb_plane::manages(block.block_type, weapon.weapon_type_id)
+        || weapon.config.component() != Some("skill_bomb_plane")
         || weapon.config.weapon_component.as_deref() != Some("weapon_bomb_plane")
     {
         return None;
@@ -89,7 +87,7 @@ pub(crate) fn prepare(
     {
         return None;
     }
-    let action_name = format!("raycast_emit_{}", weapon.weapon_type_id);
+    let action_name = format!("raycast_emit_{}", block.block_type);
     let action = catalog.actions.get(&action_name)?;
     if action.get("template")?.as_str() != Some("raycast_emit")
         || action.get("client_perform")?.as_u64() != Some(1)

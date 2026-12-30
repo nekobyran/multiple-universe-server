@@ -1,6 +1,6 @@
 //! Server-authoritative Game302 `c_combat_sync_hp_status` state and body.
 //!
-                                                                         //! `tank_guid:uint64, block_hash:uint32, status:uint8`. The native handler
+                                                                          //! `tank_guid:uint64, block_hash:uint32, status:uint8`. The native handler
 //! (`net/game_server_call_func.c_combat_sync_hp_status`) stores `status` into
 //! `block_inst.combat.hp_status`; no other field is carried.
 //!

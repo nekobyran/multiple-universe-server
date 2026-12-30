@@ -2,6 +2,42 @@
 use super::*;
 
 impl IdentityCore {
+    pub(super) fn party_selection_frame(json: &str) -> Result<ClearFrame, IdentityError> {
+        crate::party_messages::encode_sync_party_setting_blueprint(json)
+            .map(encoded_response)
+            .map_err(|_| IdentityError::Protocol)
+    }
+
+    pub(super) fn game_save_party_blueprint(
+        &mut self,
+        game: &GameSession,
+        payload: &[u8],
+    ) -> Result<Vec<ClearFrame>, IdentityError> {
+        let Some(party_id) = game.party_editor else {
+            return Ok(Vec::new());
+        };
+        let Some(room) = game.arena.and_then(|id| self.rooms.get(id)) else {
+            return Ok(Vec::new());
+        };
+        if room.match_type != 2001 || room.party_editor != Some(party_id)
+            || !room.members.contains_key(&game.ticket)
+        {
+            return Ok(Vec::new());
+        }
+        let Some(record) = self.load_party_record(party_id)? else {
+            return Ok(Vec::new());
+        };
+        if record.owner != game.player.get() as u64 {
+            return Ok(Vec::new());
+        }
+        let request = crate::party_messages::decode_save_party_blueprint(payload)
+            .map_err(|_| IdentityError::Protocol)?;
+        let snapshot = self.store.set_party_selection(
+            party_id, request.team_id, &request.select_blueprint_list,
+        ).map_err(IdentityError::Store)?;
+        Ok(vec![Self::party_selection_frame(&snapshot)?])
+    }
+
     pub(super) fn game_create_party_room(
         &mut self,
         game: &mut GameSession,

@@ -1,12 +1,14 @@
 //! Room-owned flight endpoints for quantum and 3111010 / 3111012 shock bombs.
 //!
-//! The static rows provide speed 150, no custom gravity and a 1.78-second
-//! lifetime. Using the skill's distance 100 as scene units is a private-server
-//! choice. The projectile sweeps only the distance flown in this tick, using
-//! the same finite room queries as bomb-plane flight. Unknown builder shapes
-//! remain unmodeled. This module emits no network frames, HP changes or force.
-//! The shock bomb uses its own 500-unit range and emitter lifetimes. Treating
-//! the static range field as scene units is a private-server choice.
+//! The 1204050 / 1204051 / 2013010 quantum weapons inherit
+//! `component_weapon._bullet_shoot` through `weapon_ult`. Their recovered
+//! `force=45` and `max_distance=500` become 450 scene units/s and a
+//! 5,000-unit range. The 3111010 / 3111012 shock bombs use the same base and
+//! their `force=150` becomes 1,500 scene units/s. All retain a 5,000-unit
+//! range, with emitter lifetimes of 1.78 and 10 seconds.
+//! The projectile sweeps only the distance flown in this tick, using the same
+//! finite room queries as bomb-plane flight. Unknown builder shapes remain
+//! unmodeled. This module emits no network frames, HP changes or force.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -21,10 +23,11 @@ use crate::arena::{ArenaRoom, Participation};
 use crate::arena_geometry::{ArenaGeometry, RaySample};
 use crate::arena_skills::{PlacedKind, PlacedSkills};
 
-const SPEED: f64 = 150.0;
-const RANGE: f32 = 100.0;
+const SPEED: f64 = 450.0;
+const RANGE: f32 = 5_000.0;
+const SHOCK_SPEED: f64 = 1_500.0;
 const LIFETIME: Duration = Duration::from_millis(1780);
-const SHOCK_RANGE: f32 = 500.0;
+const SHOCK_RANGE: f32 = 5_000.0;
 const SHOCK_3111012_LIFETIME: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,7 +306,9 @@ impl QuantumFlight {
         let remaining_life = self.expires_at.saturating_duration_since(self.last_tick);
         let allowed_time = elapsed.min(remaining_life);
         let remaining_range = (self.range - self.travelled).max(0.0);
-        let requested = (allowed_time.as_secs_f64() * SPEED).min(f64::from(remaining_range)) as f32;
+        let speed = if self.is_shock { SHOCK_SPEED } else { SPEED };
+        let requested =
+            (allowed_time.as_secs_f64() * speed).min(f64::from(remaining_range)) as f32;
         if requested <= 0.0 {
             if now >= self.expires_at {
                 return self.finish(QuantumEndKind::Expired, None);

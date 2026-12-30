@@ -13,49 +13,48 @@
 //! * `info_scene.DATA[id]` supplies each scene's `entrance_pos`/`entrance_rot`
 //!   and its display name.
 //!
-//! Tower anchors:
+//! Scene anchors:
 //!
-//! * Venue 1 (211/243) uses `info_gameplay_3v3_occupy_area.CENTER_POS`
-//!   `(-1596, -31, 49)`.
-//! * Venue 2 (213/244) uses the matching recovered
-//!   `info_gameplay_3v3_occupy_area.ROBOT_TARGET_POS` `(-2150, -29, 47)`;
-//!   that X is the centre of the exported walkable floor.
-//! * Venue 3 (230/246) has no recovered tower constant. Its anchor is the
-//!   area-weighted centroid of the widest walkable floor in the exported
-//!   `game_3v3control_03` triangles and keeps the same base offset below the
-//!   deck that venue 2 shows.
-//! * Venue 4 (140) uses the recovered inner-deck
-//!   `robot_target_pos` planar XZ with Y 30 units below the measured deck
-//!   (4261.1..4263.0). The outer hull is at y≈5990, so a `tower.y + 100`
-//!   probe stays on the interior deck.
-//! * Venue 5 (215) uses the area-weighted centroid of the largest connected
-//!   upward-facing floor component around the `info_scene[215]` minimap centre
-//!   `(-1596, 48)` in `game_3v3control_simple`. The scene entrance
-//!   `(-1615, 145, -3510)` identifies the tutorial map; neither the entrance
-//!   nor scene 211's tower is used as the tower coordinate.
+//! Each venue's tower XZ is recovered from the capture-zone marker drawn on
+//! its own minimap texture using that row's `info_scene.minimap.center_pos`
+//! and `side_offset` (the marker is the white rook inside the dashed capture
+//! square; the 140 airship marker is the reactor dome):
+//! 211/243 `(-1596, 49)` equals `info_gameplay_3v3_occupy_area.CENTER_POS`,
+//! 213/244 `(-801.63, -1164.015)` equals `robot_target_pos`,
+//! 230/246 `(-1187.72, -313.85)` equals `robot_target_pos`,
+//! 140 `(-340.28, -1199.45)` equals `robot_target_pos`,
+//! 215 `(-1596, -330)` is the tutorial capture marker centre, not
+//! `robot_target_pos` `(-1600, 35)` which is 365 units north of the marker.
+//! The Y values are probe references, not final resting heights: exported
+//! scene triangles supply the actual playable floor beneath every derived
+//! tower, spawn, repair-kit and shield point.
 //!
-//! The remaining fields are the reviewed private-server policy values that
-//! previously lived in `identity.rs`, `arena.rs`, `capture_navigation.rs` and
-//! `modes/mod.rs`: three lanes at `-50/0/+50`, team halves at `Z +/- 75`,
-//! repair kits at `X +/- 75`, shield doors at `lane +/- 25` and
-//! `Z +/- 30`, radius 35 and vertical tolerance 75. No new gameplay
-//! coordinate is introduced here; each scene row is derived from its tower
-//! anchor with those constants.
+//! These are static scene rows, not recovered dynamic Game1336/1299/1333
+//! captures. The global `info_gameplay_3v3_occupy_area.CENTER_POS` happens to
+//! equal scene 211/243's minimap marker; the global
+//! `info_gameplay_3v3_occupy_area.ROBOT_TARGET_POS` matches no venue marker
+//! and is not used.
+//!
+//! Team pads and objects are private placements on connected navigation
+//! surfaces. The station has a smaller connected island than the other venues.
 
 use crate::arena_geometry::ArenaGeometry;
 use getrandom::fill;
 
-/// Native lane order used by all three team seats.
-pub const CAPTURE_LANES: [f32; 3] = [-50.0, 0.0, 50.0];
-const TEAM_HALF_Z: f32 = 75.0;
-const REPAIR_KIT_X: f32 = 75.0;
-const SHIELD_LANE_X: f32 = 25.0;
-const SHIELD_TOWER_Z: f32 = 30.0;
+pub const CAPTURE_LANES: [f32; 3] = [-100.0, 0.0, 100.0];
+const TEAM_HALF_Z: f32 = 190.0;
+const REPAIR_KIT_X: f32 = 185.0;
 const TOWER_RADIUS: f32 = 35.0;
+/// Scenes 230/246 place the tower at the centre of a sealed structure. The
+/// nearest walkable node connected to all six spawn seats is 72.54 units from
+/// the tower, so 35 and 70 leave every spawn with no capture route; 75 is the
+/// first five-unit navigation grid radius that includes that component.
+const TOWER_RADIUS_PAGODA: f32 = 75.0;
 const TOWER_VERTICAL_TOLERANCE: f32 = 75.0;
 const KIT_REST_LIFT: f32 = 1.0;
 const SHIELD_REST_LIFT: f32 = 1.0;
 const PROBE_ABOVE_TOWER: f32 = 100.0;
+const WALKABLE_NORMAL_Y: f32 = 0.5;
 
 /// One playable capture venue instance.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,7 +67,7 @@ pub struct CaptureMap {
     pub name: &'static str,
     pub entrance: [f32; 3],
     pub rotation: f32,
-    /// Recovered tower base or the ground-derived venue 3 anchor.
+    /// Minimap marker with a probe height for the playable level.
     pub tower: [f32; 3],
     pub tower_radius: f32,
     pub vertical_tolerance: f32,
@@ -80,26 +79,27 @@ pub struct CaptureMap {
 }
 
 const VENUE_1: [f32; 3] = [-1596.0, -31.0, 49.0];
-const VENUE_2: [f32; 3] = [-2150.0, -29.0, 47.0];
-/// Ground evidence: area-weighted centroid of the walkable
-/// `game_3v3control_03` floor (`-979.1, 2.4, -1156.8`) shifted by the same
-/// 30-unit base offset venue 2 shows.
-const VENUE_3: [f32; 3] = [-979.0, -28.0, -1157.0];
-/// Recovered `robot_target_pos` XZ; the measured inner deck is 4261.1..4263.0
-/// and the tower base sits 30 units below it.
-const VENUE_4: [f32; 3] = [-340.28, 4231.1, -1199.45];
-/// Area-weighted centroid of the largest connected upward-facing floor
-/// component around `info_scene[215].minimap.center_pos` in
-/// `game_3v3control_simple` (`-1600.0, -24.617, -0.578`). The Y is only the
-/// geometry fallback; live consumers sample the surface below this XZ.
-const VENUE_5: [f32; 3] = [-1600.0, -24.617, -0.578];
+const VENUE_2: [f32; 3] = [-801.63, -252.65, -1164.015];
+const VENUE_3: [f32; 3] = [-1187.72, 0.0, -313.85];
+const VENUE_4: [f32; 3] = [-340.28, 4261.11, -1199.45];
+const VENUE_5: [f32; 3] = [-1596.0, 0.0, -330.0];
 
 const fn point(tower: [f32; 3], x: f32, z: f32) -> [f32; 3] {
     [tower[0] + x, tower[1], tower[2] + z]
 }
 
-const fn spawns(tower: [f32; 3], red: bool) -> [[f32; 3]; 3] {
-    let z = if red { TEAM_HALF_Z } else { -TEAM_HALF_Z };
+// A row-90 hull is 70 units wide. Stagger the station wings to keep
+// the three hulls apart without leaving the connected central platform.
+const fn station_spawns(side: f32) -> [[f32; 3]; 3] {
+    [
+        point(VENUE_1, -75.0, side * 55.0),
+        point(VENUE_1, 0.0, side * 95.0),
+        point(VENUE_1, 75.0, side * 55.0),
+    ]
+}
+
+const fn spawns(tower: [f32; 3], side: f32) -> [[f32; 3]; 3] {
+    let z = side * TEAM_HALF_Z;
     [
         point(tower, CAPTURE_LANES[0], z),
         point(tower, CAPTURE_LANES[1], z),
@@ -107,11 +107,8 @@ const fn spawns(tower: [f32; 3], red: bool) -> [[f32; 3]; 3] {
     ]
 }
 
-const fn repair_kits(tower: [f32; 3]) -> [[f32; 3]; 2] {
-    [
-        point(tower, -REPAIR_KIT_X, 0.0),
-        point(tower, REPAIR_KIT_X, 0.0),
-    ]
+const fn repair_kits(tower: [f32; 3], x: f32) -> [[f32; 3]; 2] {
+    [point(tower, -x, 0.0), point(tower, x, 0.0)]
 }
 
 const MAPS: &[CaptureMap] = &[
@@ -124,11 +121,11 @@ const MAPS: &[CaptureMap] = &[
         tower: VENUE_1,
         tower_radius: TOWER_RADIUS,
         vertical_tolerance: TOWER_VERTICAL_TOLERANCE,
-        repair_kits: repair_kits(VENUE_1),
-        blue_spawns: spawns(VENUE_1, false),
-        red_spawns: spawns(VENUE_1, true),
-        blue_shield: point(VENUE_1, -SHIELD_LANE_X, SHIELD_TOWER_Z),
-        red_shield: point(VENUE_1, SHIELD_LANE_X, -SHIELD_TOWER_Z),
+        repair_kits: repair_kits(VENUE_1, 95.0),
+        blue_spawns: station_spawns(-1.0),
+        red_spawns: station_spawns(1.0),
+        blue_shield: point(VENUE_1, 0.0, -45.0),
+        red_shield: point(VENUE_1, 0.0, 45.0),
     },
     CaptureMap {
         scene: 243,
@@ -139,11 +136,11 @@ const MAPS: &[CaptureMap] = &[
         tower: VENUE_1,
         tower_radius: TOWER_RADIUS,
         vertical_tolerance: TOWER_VERTICAL_TOLERANCE,
-        repair_kits: repair_kits(VENUE_1),
-        blue_spawns: spawns(VENUE_1, false),
-        red_spawns: spawns(VENUE_1, true),
-        blue_shield: point(VENUE_1, -SHIELD_LANE_X, SHIELD_TOWER_Z),
-        red_shield: point(VENUE_1, SHIELD_LANE_X, -SHIELD_TOWER_Z),
+        repair_kits: repair_kits(VENUE_1, 95.0),
+        blue_spawns: station_spawns(-1.0),
+        red_spawns: station_spawns(1.0),
+        blue_shield: point(VENUE_1, 0.0, -45.0),
+        red_shield: point(VENUE_1, 0.0, 45.0),
     },
     CaptureMap {
         scene: 213,
@@ -154,11 +151,11 @@ const MAPS: &[CaptureMap] = &[
         tower: VENUE_2,
         tower_radius: TOWER_RADIUS,
         vertical_tolerance: TOWER_VERTICAL_TOLERANCE,
-        repair_kits: repair_kits(VENUE_2),
-        blue_spawns: spawns(VENUE_2, false),
-        red_spawns: spawns(VENUE_2, true),
-        blue_shield: point(VENUE_2, -SHIELD_LANE_X, SHIELD_TOWER_Z),
-        red_shield: point(VENUE_2, SHIELD_LANE_X, -SHIELD_TOWER_Z),
+        repair_kits: repair_kits(VENUE_2, REPAIR_KIT_X),
+        blue_spawns: spawns(VENUE_2, -1.0),
+        red_spawns: spawns(VENUE_2, 1.0),
+        blue_shield: point(VENUE_2, 0.0, -120.0),
+        red_shield: point(VENUE_2, 0.0, 120.0),
     },
     CaptureMap {
         scene: 244,
@@ -169,11 +166,11 @@ const MAPS: &[CaptureMap] = &[
         tower: VENUE_2,
         tower_radius: TOWER_RADIUS,
         vertical_tolerance: TOWER_VERTICAL_TOLERANCE,
-        repair_kits: repair_kits(VENUE_2),
-        blue_spawns: spawns(VENUE_2, false),
-        red_spawns: spawns(VENUE_2, true),
-        blue_shield: point(VENUE_2, -SHIELD_LANE_X, SHIELD_TOWER_Z),
-        red_shield: point(VENUE_2, SHIELD_LANE_X, -SHIELD_TOWER_Z),
+        repair_kits: repair_kits(VENUE_2, REPAIR_KIT_X),
+        blue_spawns: spawns(VENUE_2, -1.0),
+        red_spawns: spawns(VENUE_2, 1.0),
+        blue_shield: point(VENUE_2, 0.0, -120.0),
+        red_shield: point(VENUE_2, 0.0, 120.0),
     },
     CaptureMap {
         scene: 215,
@@ -186,11 +183,11 @@ const MAPS: &[CaptureMap] = &[
         tower: VENUE_5,
         tower_radius: TOWER_RADIUS,
         vertical_tolerance: TOWER_VERTICAL_TOLERANCE,
-        repair_kits: repair_kits(VENUE_5),
-        blue_spawns: spawns(VENUE_5, false),
-        red_spawns: spawns(VENUE_5, true),
-        blue_shield: point(VENUE_5, -SHIELD_LANE_X, SHIELD_TOWER_Z),
-        red_shield: point(VENUE_5, SHIELD_LANE_X, -SHIELD_TOWER_Z),
+        repair_kits: repair_kits(VENUE_5, REPAIR_KIT_X),
+        blue_spawns: spawns(VENUE_5, -1.0),
+        red_spawns: spawns(VENUE_5, 1.0),
+        blue_shield: point(VENUE_5, 0.0, -120.0),
+        red_shield: point(VENUE_5, 0.0, 120.0),
     },
     CaptureMap {
         scene: 230,
@@ -199,13 +196,13 @@ const MAPS: &[CaptureMap] = &[
         entrance: [-763.0, 150.0, -3200.0],
         rotation: 0.0,
         tower: VENUE_3,
-        tower_radius: TOWER_RADIUS,
+        tower_radius: TOWER_RADIUS_PAGODA,
         vertical_tolerance: TOWER_VERTICAL_TOLERANCE,
-        repair_kits: repair_kits(VENUE_3),
-        blue_spawns: spawns(VENUE_3, false),
-        red_spawns: spawns(VENUE_3, true),
-        blue_shield: point(VENUE_3, -SHIELD_LANE_X, SHIELD_TOWER_Z),
-        red_shield: point(VENUE_3, SHIELD_LANE_X, -SHIELD_TOWER_Z),
+        repair_kits: repair_kits(VENUE_3, REPAIR_KIT_X),
+        blue_spawns: spawns(VENUE_3, -1.0),
+        red_spawns: spawns(VENUE_3, 1.0),
+        blue_shield: point(VENUE_3, 0.0, -120.0),
+        red_shield: point(VENUE_3, 0.0, 120.0),
     },
     CaptureMap {
         scene: 246,
@@ -214,13 +211,13 @@ const MAPS: &[CaptureMap] = &[
         entrance: [-1426.0, 150.0, -4124.0],
         rotation: 0.0,
         tower: VENUE_3,
-        tower_radius: TOWER_RADIUS,
+        tower_radius: TOWER_RADIUS_PAGODA,
         vertical_tolerance: TOWER_VERTICAL_TOLERANCE,
-        repair_kits: repair_kits(VENUE_3),
-        blue_spawns: spawns(VENUE_3, false),
-        red_spawns: spawns(VENUE_3, true),
-        blue_shield: point(VENUE_3, -SHIELD_LANE_X, SHIELD_TOWER_Z),
-        red_shield: point(VENUE_3, SHIELD_LANE_X, -SHIELD_TOWER_Z),
+        repair_kits: repair_kits(VENUE_3, REPAIR_KIT_X),
+        blue_spawns: spawns(VENUE_3, -1.0),
+        red_spawns: spawns(VENUE_3, 1.0),
+        blue_shield: point(VENUE_3, 0.0, -120.0),
+        red_shield: point(VENUE_3, 0.0, 120.0),
     },
     CaptureMap {
         scene: 140,
@@ -231,11 +228,11 @@ const MAPS: &[CaptureMap] = &[
         tower: VENUE_4,
         tower_radius: TOWER_RADIUS,
         vertical_tolerance: TOWER_VERTICAL_TOLERANCE,
-        repair_kits: repair_kits(VENUE_4),
-        blue_spawns: spawns(VENUE_4, false),
-        red_spawns: spawns(VENUE_4, true),
-        blue_shield: point(VENUE_4, -SHIELD_LANE_X, SHIELD_TOWER_Z),
-        red_shield: point(VENUE_4, SHIELD_LANE_X, -SHIELD_TOWER_Z),
+        repair_kits: repair_kits(VENUE_4, REPAIR_KIT_X),
+        blue_spawns: spawns(VENUE_4, -1.0),
+        red_spawns: spawns(VENUE_4, 1.0),
+        blue_shield: point(VENUE_4, 0.0, -120.0),
+        red_shield: point(VENUE_4, 0.0, 120.0),
     },
 ];
 
@@ -300,7 +297,10 @@ impl CaptureMap {
 
     fn settled(&self, authored: [f32; 3], lift: f32, geometry: Option<&ArenaGeometry>) -> [f32; 3] {
         let ground = geometry.and_then(|geometry| {
-            geometry.ground_under([authored[0], self.tower[1] + PROBE_ABOVE_TOWER, authored[2]])
+            geometry.upward_surface_under(
+                [authored[0], self.tower[1] + PROBE_ABOVE_TOWER, authored[2]],
+                WALKABLE_NORMAL_Y,
+            )
         });
         ground.map_or(authored, |ground| [authored[0], ground + lift, authored[2]])
     }

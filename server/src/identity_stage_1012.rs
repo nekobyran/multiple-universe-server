@@ -32,8 +32,21 @@ impl IdentityCore {
         dynamic: bool,
         rotation: [f32; 4],
     ) -> Result<(u64, Vec<Vec<u8>>), IdentityError> {
+        self.spawn_trial_target_with_tank(game, npc_id, npc_id, pos, dynamic, rotation)
+    }
+
+    pub(super) fn spawn_trial_target_with_tank(
+        &mut self,
+        game: &GameSession,
+        npc_id: u32,
+        tank_tpl: u32,
+        pos: [f32; 3],
+        dynamic: bool,
+        rotation: [f32; 4],
+    ) -> Result<(u64, Vec<Vec<u8>>), IdentityError> {
         let room_id = game.arena.ok_or(IdentityError::WrongPhase)?;
-        let plan = crate::world::recovered_tank_blueprint(npc_id).ok_or(IdentityError::Protocol)?;
+        let plan =
+            crate::world::recovered_tank_blueprint(tank_tpl).ok_or(IdentityError::Protocol)?;
         let slot = crate::arena_bot_runtime::BotSpawnSlot {
             plan,
             pos,
@@ -92,6 +105,15 @@ impl IdentityCore {
             .bots
             .add_stage_npc(&slot, &self.config.combat, &policy)
             .map_err(|_| IdentityError::Protocol)?;
+        // The next room tick rebuilds this cache. Publish the new enemy now so
+        // a request arriving after a task transition already sees the same
+        // player/enemy split instead of a missing team entry.
+        room.combat_teams.insert(guid, 2);
+        for member in room.members.values() {
+            room.combat_teams
+                .entry(member.player.id.get() as u64)
+                .or_insert(1);
+        }
         frames.extend(room.bots.initial_physics_frames_for(&[guid]));
         Ok((guid, frames))
     }

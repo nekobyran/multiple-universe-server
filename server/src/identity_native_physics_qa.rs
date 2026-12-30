@@ -51,6 +51,134 @@ impl IdentityCore {
     }
 }
 
+impl NativePhysicsQa {
+    pub(super) fn venture_preview(self, player: PlayerId) -> bool {
+        self.player == player
+            && std::env::var_os("MU_QA_VENTURE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    }
+
+    /// Opt-in local fixtures only. Never replace a recovered product preview
+    /// (slot 801) or enable practice opponents for regular shop accounts.
+    pub(super) fn shop_target(self, room: &ArenaRoom) -> bool {
+        room.match_type() == 402 && room.map_scene_id() == 217
+            && room.members.len() == 1
+            && room.members.values().any(|m| m.player.id == self.player
+                && ((m.plan.name.starts_with(b"QA-shop-") && (811..900).contains(&m.plan.id))
+                    || (self.venture_preview(m.player.id) && m.plan.name.starts_with(b"QA-venture-")
+                        && (1601..=1630).contains(&m.plan.id))))
+            && std::env::var_os("MU_QA_NEAR_TARGET").as_deref() == Some(std::ffi::OsStr::new("1"))
+    }
+
+    pub(super) fn place_fixture(
+        self, room: &ArenaRoom, slots: &mut [crate::arena_bot_runtime::BotSpawnSlot],
+    ) -> Result<bool, super::IdentityError> {
+        if self.shop_target(room) {
+            let start = room.world.initial_snapshot().pos;
+            let slot = slots.first_mut().ok_or(super::IdentityError::Protocol)?;
+            let name = &room.members.values().next().ok_or(super::IdentityError::Protocol)?.plan.name;
+            let selected = |id: &u32| name.ends_with(format!("-npc{id}").as_bytes());
+            // These three rows have no player weapon. Exercise one at a
+            // time on the single top mount of the original 71001 tower.
+            let mortar = [5004070, 5004071, 5014071].into_iter().find(selected);
+            let npc = if mortar.is_some() {
+                Some(71001)
+            } else {
+                [61110u32, 61111, 71001, 71002, 71003, 71004, 71007].into_iter().find(selected)
+            };
+            if let Some(id) = npc {
+                slot.plan = crate::world::recovered_tank_blueprint(id)
+                    .ok_or(super::IdentityError::Protocol)?;
+                if id >= 71001 {
+                    slot.plan.id = 1601;
+                }
+                if let Some(kind) = mortar {
+                    let mount = slot.plan.plan.iter_mut().find(|b| b.block_type == 5004041)
+                        .ok_or(super::IdentityError::Protocol)?;
+                    mount.block_type = kind;
+                }
+                slot.entry.type_id = 54002;
+                slot.entry.npc_id = u64::from(id);
+                slot.rotation = [0.0, 1.0, 0.0, 0.0];
+            }
+            slot.pos = [start[0], start[1] + 5.0, start[2] + 180.0];
+            emit("shop_target", json!({"template":npc.unwrap_or(slot.entry.type_id),
+                "mortar":mortar, "position":slot.pos}));
+            return Ok(npc.is_some());
+        }
+        if !cfg!(debug_assertions) || room.match_type() != 400 || room.map_scene_id() != 203
+            || room.members.len() != 1 || !room.members.values().any(|m| m.player.id == self.player)
+            || std::env::var_os("MU_QA_NEAR_TARGET").as_deref() != Some(std::ffi::OsStr::new("1"))
+        {
+            return Ok(false);
+        }
+        if let Some(slot) = slots.iter_mut().find(|slot| slot.entry.type_id == 54000) {
+            let start = room.world.initial_snapshot().pos;
+            slot.pos = [start[0], slot.pos[1], start[2] + 210.0];
+            emit("training_target", json!({"template":54000, "position":slot.pos}));
+        }
+        Ok(false)
+    }
+
+    pub(super) fn training_action(self, room: &ArenaRoom, action: &crate::arena::combat::ActionRecord) {
+        if !matches!(room.match_type(), 400 | 402) || action.attacker != self.player.get() as u64 {
+            return;
+        }
+        let module = room.members.values()
+            .find(|member| member.player.id == self.player)
+            .and_then(|member| member.plan.plan.iter().find(|block| block.id == action.block_guid))
+            .map(|block| block.block_type);
+        let name = std::str::from_utf8(&action.action_type).ok()
+            .filter(|name| name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+        emit("training_action", json!({"module":module,"name":name,
+            "targeted":action.target != 0,"self_target":action.target == action.attacker}));
+    }
+
+    pub(super) fn hit(self, room: &ArenaRoom, hit: &crate::arena::HitOutcome, weapon: u32) {
+        if room.match_type() == 402 && hit.target == self.player.get() as u64
+            && let Some(bot) = room.bots.entry(hit.damage_attacker)
+        {
+            emit("shop_incoming", json!({"npc":bot.npc_id,"weapon":weapon,"block":hit.block_type,
+                "before":hit.before_hp,"after":hit.after_hp,"shield":hit.shield.is_some(),
+                "enabled":hit.shield.as_ref().map(|s| s.enabled)}));
+        }
+        if room.match_type() == 800 && hit.before_hp > hit.after_hp {
+            let player = self.player.get() as u64;
+            let outgoing = hit.damage_attacker == player;
+            let other = if outgoing { hit.target } else { hit.damage_attacker };
+            if (outgoing || hit.target == player)
+                && let Some(bot) = room.bots.entry(other)
+            {
+                emit("trial_damage", json!({
+                    "scene": room.map_scene_id(), "npc": bot.npc_id,
+                    "player_fired": outgoing, "weapon": weapon, "block": hit.block_type,
+                    "before": hit.before_hp, "after": hit.after_hp,
+                    "broken": hit.broken, "core": hit.core_broken,
+                    "shield": hit.shield.is_some()
+                }));
+            }
+        }
+        if matches!(room.match_type(), 400 | 402) && hit.damage_attacker == self.player.get() as u64
+            && hit.target != hit.damage_attacker && hit.before_hp > hit.after_hp
+        {
+            emit("training_hit", json!({"weapon":weapon, "block":hit.block_type,
+                "before":hit.before_hp, "after":hit.after_hp, "broken":hit.broken,
+                "core":hit.core_broken, "shield":hit.shield.is_some()}));
+        }
+    }
+}
+
+pub(super) fn skill_input(kind: u32) {
+    emit("skill_input", json!({"block_type":kind}));
+}
+
+pub(super) fn trial_projectile(weapon: Option<u32>, position: [f32; 3], state: &str) {
+    emit("trial_projectile", json!({"weapon":weapon, "position":position, "state":state}));
+}
+
+pub(super) fn held_ray(kind: u32, block: u64) {
+    emit("held_ray", json!({"block_type":kind, "block":block}));
+}
+
 fn emit(kind: &str, sample: Value) {
     eprintln!(
         "native_physics_qa {}",
@@ -64,7 +192,22 @@ impl NativePhysicsQa {
         player: PlayerId,
         room: &ArenaRoom,
     ) -> Option<([f32; 3], [f32; 4])> {
-        if player != self.player || room.match_type() != 400 || room.scene_id() & 255 != 203 {
+        if player != self.player {
+            return None;
+        }
+        if room.match_type() == 402 {
+            let member = room.members.values().find(|m| m.player.id == player)?;
+            let plan = &member.plan;
+            let blocks: Vec<_> = plan.plan.iter().map(|block| {
+                let button = plan.skill_plan.iter().find(|button| {
+                    button.block_positions.iter().any(|pos| pos.iter().copied()
+                        .eq(block.position.iter().copied().map(f32::from)))
+                });
+                json!([block.block_type, block.position, block.rotation, button.map(|b| b.index)])
+            }).collect();
+            emit("shop_plan", json!({"slot":plan.id, "blocks":blocks}));
+            return None;
+        } else if room.match_type() != 400 || room.scene_id() & 255 != 203 {
             return None;
         }
         let mut snapshot = room.world.initial_snapshot();
@@ -289,6 +432,13 @@ pub(super) fn showroom_barrel(
         })
     }).collect();
     emit("showroom_barrel", json!({
+        "module":block.block_type,
+        "prediction":extra.get("predict_pos").and_then(|p| p.get("value").unwrap_or(p).as_array())
+            .map(|v| v.iter().take(3).map(Value::as_f64).collect::<Vec<_>>()),
+        "prediction_seconds":extra.get("predict_time").and_then(Value::as_f64),
+        "fields":extra.as_object().map(|o| o.keys().filter(|k|
+            k.len() <= 32 && k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        ).collect::<Vec<_>>()),
         "grid":planned,"mount":mount,"selected_sync":barrel.map(|entry| entry.selected),
         "explicit_cast_selection":extra.get("select_barrel"),
         "target_count":extra.get("target_list").and_then(Value::as_array).map(Vec::len),

@@ -1,4 +1,4 @@
-//! Server inventory catalog. IDs must come from recovered original data.
+//! Server inventory catalog for recovered items and explicit private extensions.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -135,6 +135,7 @@ pub struct CatalogItem {
 pub struct Catalog {
     items: BTreeSet<CatalogItem>,
     themes: Vec<String>,
+    titles: Vec<u32>,
     builtin: BTreeSet<CatalogItem>,
 }
 
@@ -143,6 +144,7 @@ impl Catalog {
         Self {
             items: items.into_iter().collect(),
             themes: Vec::new(),
+            titles: Vec::new(),
             builtin: BTreeSet::new(),
         }
     }
@@ -157,6 +159,11 @@ impl Catalog {
         &self.themes
     }
 
+    /// Display-title IDs use a different ID space from title inventory items.
+    pub fn titles(&self) -> &[u32] {
+        &self.titles
+    }
+
     pub fn is_builtin(&self, item: CatalogItem) -> bool {
         self.builtin.contains(&item)
     }
@@ -167,6 +174,8 @@ impl Catalog {
             blocks: Vec<u32>,
             #[serde(rename = "themeFamilies")]
             theme_families: Vec<String>,
+            #[serde(default)]
+            titles: Vec<u32>,
             defaults: RecoveredDefaults,
         }
         #[derive(Deserialize)]
@@ -228,8 +237,19 @@ impl Catalog {
                     .map(|type_id| CatalogItem { kind, type_id }),
             );
         }
+        // Official private extension modules use the same ownership pipeline
+        // as other catalog items. They are not recovered original-game data.
+        items.extend([
+            crate::arena::rotary::ROTARY_AXIS,
+            crate::arena::rotary::ROTARY_CONNECTOR,
+            crate::arena::rotary::ROTARY_CARRIER,
+        ].into_iter().map(|type_id| CatalogItem {
+            kind: ItemKind::Module,
+            type_id,
+        }));
         let mut result = Self::new(items);
         result.themes = contract.catalog.theme_families;
+        result.titles = contract.catalog.titles;
         result.builtin.insert(CatalogItem {
             kind: ItemKind::Paint,
             type_id: contract.catalog.defaults.default_paint,

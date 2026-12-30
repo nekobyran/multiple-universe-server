@@ -1,4 +1,4 @@
-//! Private-server ray hits against tank block centres.
+//! Private-server ray hits against live occupied module cells.
 
 use crate::arena::combat::{BlockHealth, CombatCatalog};
 use crate::arena::volley::{BLOCK_SIZE, block_world_position};
@@ -15,6 +15,66 @@ pub(crate) struct HitTarget {
 pub(super) struct SettledHit {
     pub target: HitTarget,
     pub outcome: HitOutcome,
+}
+
+type RayDiagnostic = (&'static str, String);
+
+/// Match the equipment-centre limit used by auto-hit reports. A missing
+/// collision map is reported separately from an actual obstruction.
+pub(crate) fn auto_gun_path(
+    room: &ArenaRoom,
+    origin: [f32; 3],
+    target_center: [f32; 3],
+    range: f32,
+) -> Result<Option<RayDiagnostic>, RayDiagnostic> {
+    let mut note = None;
+    let delta = [
+        target_center[0] - origin[0],
+        target_center[1] - origin[1],
+        target_center[2] - origin[2],
+    ];
+    let distance = delta.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if !distance.is_finite() || distance <= 1e-4 {
+        return Err((
+            "auto-gun target position is degenerate",
+            format!("distance {distance}"),
+        ));
+    }
+    if distance > range {
+        return Err((
+            "auto-gun target is outside recovered range",
+            format!("distance {distance:.2} > max_distance {range:.2}"),
+        ));
+    }
+    if let Some(geometry) = room.geometry.as_deref() {
+        match geometry.raycast(origin, delta, distance) {
+            crate::arena_geometry::RaySample::Hit {
+                distance: wall_distance,
+                ..
+            } if wall_distance + 0.05 < distance => {
+                return Err((
+                    "scene geometry blocks the auto-gun ray",
+                    format!(
+                        "wall {wall_distance:.2} < target {distance:.2}"
+                    ),
+                ));
+            }
+            crate::arena_geometry::RaySample::OutsideDomain => {
+                note = Some((
+                    "scene geometry outside domain; occlusion check skipped",
+                    format!("origin {origin:?} target {target_center:?}"),
+                ));
+            }
+            crate::arena_geometry::RaySample::Hit { .. }
+            | crate::arena_geometry::RaySample::Clear => {}
+        }
+    } else {
+        note = Some((
+            "room has no scene geometry; occlusion check skipped",
+            format!("origin {origin:?} target {target_center:?}"),
+        ));
+    }
+    Ok(note)
 }
 
 fn normalized(direction: [f32; 3]) -> Option<[f32; 3]> {
@@ -57,8 +117,8 @@ fn is_alive(room: &ArenaRoom, guid: u64) -> bool {
             .is_none_or(|entry| entry.alive)
 }
 
-fn is_enemy(room: &ArenaRoom, shooter: u64, target: u64) -> bool {
-    if shooter == target {
+pub(crate) fn is_enemy(room: &ArenaRoom, shooter: u64, target: u64) -> bool {
+    if shooter == target || !room.hostile_action_allowed(shooter, target) {
         return false;
     }
     let shooter_team = room.combat_teams.get(&shooter).copied();
@@ -71,30 +131,42 @@ pub(crate) fn targetable_enemy(room: &ArenaRoom, shooter: u64, target: u64) -> b
     is_alive(room, target) && is_enemy(room, shooter, target)
 }
 
-fn consider_tank(
+pub(super) fn consider_tank(
     best: &mut Option<(f32, HitTarget)>,
     guid: u64,
     snapshot: crate::client_gameplay::ClientSnapshot,
     health: &std::collections::BTreeMap<u32, BlockHealth>,
+    plan: &crate::trial_messages::BlueprintData,
+    rotary: Option<&crate::identity::identity_rotary::RotaryVehicle>,
     muzzle: [f32; 3],
     direction: [f32; 3],
     max_distance: f32,
 ) {
-    for (block_hash, block) in health {
+    let rotations: std::collections::BTreeMap<_, _> = plan.plan.iter()
+        .map(|part| (part.id, part.rotation)).collect();
+    let mut shapes = std::collections::BTreeMap::new();
+    for (&hash, block) in health {
         if block.hp == 0 {
             continue;
         }
-        consider_block(
-            best,
-            HitTarget {
-                target: guid,
-                block_hash: *block_hash,
-            },
-            block_world_position(snapshot, *block_hash),
-            muzzle,
-            direction,
-            max_distance,
-        );
+        let grid = crate::arena::combat::decode_grid_position_key(hash);
+        let pose = rotary.and_then(|state| state.local_pose(grid));
+        let center = if let Some((position, _)) = pose {
+            crate::arena::volley::local_world_position(snapshot, position.map(|v| v * BLOCK_SIZE))
+        } else {
+            block_world_position(snapshot, hash)
+        };
+        let rotation = rotations.get(&block.block_guid).copied().unwrap_or(0);
+        let parts = shapes.entry((block.block_type, rotation)).or_insert_with(|| {
+            crate::arena::attachment::occupied_boxes(block.block_type, rotation)
+                .unwrap_or_else(|| vec![([0.0; 3], [0.5; 3])])
+        });
+        let reach = best.map_or(max_distance, |(distance, _)| distance);
+        if let Some(distance) = crate::arena::volley::projectile_scene::module_ray_distance(
+            muzzle, direction, reach, center, snapshot.rotation, pose.map(|(_, delta)| delta), parts,
+        ) && best.is_none_or(|(old, _)| distance < old) {
+            *best = Some((distance, HitTarget { target: guid, block_hash: hash }));
+        }
     }
 }
 
@@ -129,9 +201,7 @@ fn consider_block(
     }
 }
 
-/// Finds the nearest live enemy block whose centre lies inside one half-cell of
-/// the ray. The scene mesh truncates the query first; without scene geometry no
-/// shot is settled.
+/// The scene mesh truncates the ray before it can reach a module behind cover.
 pub(crate) fn find_target(
     room: &ArenaRoom,
     shooter: u64,
@@ -139,10 +209,20 @@ pub(crate) fn find_target(
     direction: [f32; 3],
     max_distance: f32,
 ) -> Option<HitTarget> {
+    find_contact(room, shooter, muzzle, direction, max_distance).map(|(hit, _)| hit)
+}
+
+pub(crate) fn find_contact(
+    room: &ArenaRoom,
+    shooter: u64,
+    muzzle: [f32; 3],
+    direction: [f32; 3],
+    max_distance: f32,
+) -> Option<(HitTarget, [f32; 3])> {
     let direction = normalized(direction)?;
     let distance = ray_distance(room, muzzle, direction, max_distance)?;
     let mut best = None;
-    for member in room.members.values() {
+    for (ticket, member) in &room.members {
         let guid = member.player.id.get() as u64;
         if !member.entered
             || member.dismantled
@@ -160,6 +240,8 @@ pub(crate) fn find_target(
             guid,
             member.snapshot,
             &member.health,
+            &member.plan,
+            room.rotary.get(ticket),
             muzzle,
             direction,
             distance,
@@ -184,12 +266,16 @@ pub(crate) fn find_target(
             guid,
             actor.snapshot(),
             health,
+            actor.blueprint(),
+            None,
             muzzle,
             direction,
             distance,
         );
     }
-    best.map(|(_, target)| target)
+    best.map(|(reach, target)| {
+        (target, std::array::from_fn(|i| muzzle[i] + direction[i] * reach))
+    })
 }
 
 /// Nearest enemy block along a client-reported segment, without truncating at
@@ -223,7 +309,7 @@ pub(crate) fn first_block_along_with_controlled_vehicles(
         segment
     };
     let mut best = None;
-    for member in room.members.values() {
+    for (ticket, member) in &room.members {
         let guid = member.player.id.get() as u64;
         if !member.entered
             || member.dismantled
@@ -241,6 +327,8 @@ pub(crate) fn first_block_along_with_controlled_vehicles(
             guid,
             member.snapshot,
             &member.health,
+            &member.plan,
+            room.rotary.get(ticket),
             origin,
             direction,
             reach,
@@ -265,6 +353,8 @@ pub(crate) fn first_block_along_with_controlled_vehicles(
             guid,
             actor.snapshot(),
             health,
+            actor.blueprint(),
+            None,
             origin,
             direction,
             reach,
@@ -310,27 +400,9 @@ pub(super) fn fire(
         .iter()
         .find(|(_, member)| member.player.id.get() as u64 == target.target)
         .map(|(ticket, _)| *ticket);
-    let outcome = match ticket {
-        Some(ticket) => room.resolve_member_hit(
-            ticket,
-            target.block_hash,
-            damage,
-            action_type,
-            shooter,
-            muzzle,
-            break_core,
-            catalog,
-        ),
-        None => room.resolve_bot_hit_from(
-            shooter,
-            target.target,
-            target.block_hash,
-            damage,
-            action_type,
-            break_core,
-            catalog,
-        ),
-    }?;
+    let outcome = room.resolve_physical_hit(
+        ticket, target, damage, action_type, shooter, muzzle, break_core, catalog,
+    )?;
     room.reveal_after_damage(target.target);
     Some(SettledHit { target, outcome })
 }

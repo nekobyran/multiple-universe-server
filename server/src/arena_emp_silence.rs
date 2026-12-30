@@ -127,14 +127,6 @@ fn hostile(room: &ArenaRoom, owner: u64, target: u64, robot: bool, now: Instant)
     {
         return false;
     }
-    if room.is_creative()
-        && !room
-            .creative_duels
-            .contains(&(owner.min(target), owner.max(target)))
-    {
-        return false;
-    }
-
     let owner_team = room.combat_teams.get(&owner).copied();
     let robot_entry = robot.then(|| room.bots.entry(target)).flatten();
     let target_team = room.combat_teams.get(&target).copied().or_else(|| {

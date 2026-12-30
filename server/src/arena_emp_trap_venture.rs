@@ -1,12 +1,13 @@
 //! Three projectile actions belonging to physical weapon 5005010.
 //!
 //! The recovered skill has one barrel and names three emitter actions, but no
-//! spacing, server-trailing parameters, HP damage or release force is given.
-//! The private room starts all three simultaneously at the admitted barrel
-//! pose and interprets the skill's muzzle velocity as scene units per second,
-//! as for 3404010. A zero effect time is evaluated by the existing flight
-//! window rule. No force or HP damage is inferred. Physical block 5015011 has
-//! a separate melee skill and is not an alias for this weapon.
+//! spacing, server-trailing parameters or HP damage is given. Each emitted
+//! action carries force 10 and range 500 in blueprint cells. The inherited
+//! `component_weapon._bullet_shoot` converts them to speed 100 and range 5000
+//! in scene units, with zero host inertia. The private room starts all three
+//! simultaneously at the admitted barrel pose. A zero effect time is
+//! evaluated by the existing flight window rule. No HP damage is inferred. Physical block 5015011
+//! resolves to weapon 5005010. Skill 5015011 instead belongs to block 5015010.
 
 use super::*;
 use crate::arena::volley;
@@ -17,7 +18,7 @@ pub(super) const SHIELD_ACTION: &[u8] = b"attr_subshield_3404010";
 const ACTIONS: [&str; 3] = ["emit_5005010", "emit_5005011", "emit_5005012"];
 
 pub(crate) fn manages(block_type: u32, weapon_type: u32) -> bool {
-    block_type == WEAPON && weapon_type == WEAPON
+    matches!(block_type, WEAPON | 5_015_011) && weapon_type == WEAPON
 }
 
 /// Call after the room's equipment, ownership, ammunition and cadence checks.
@@ -85,11 +86,6 @@ pub(crate) fn from_emitter(
     if named.as_slice() != ACTIONS.as_slice() {
         return Err(EmpLaunchError::MissingEmitterFields);
     }
-    let speed = weapon
-        .config
-        .muzzle_velocity
-        .filter(|speed| speed.is_finite() && *speed > 0.0)
-        .ok_or(EmpLaunchError::MissingEmitterFields)?;
     let profiles = catalog.emitter_profiles(&weapon.config);
     if profiles.len() != ACTIONS.len() {
         return Err(EmpLaunchError::MissingEmitterFields);
@@ -122,7 +118,14 @@ pub(crate) fn from_emitter(
             .max_range
             .or(weapon.config.max_distance)
             .filter(|range| range.is_finite() && *range > 0.0)
-            .ok_or(EmpLaunchError::MissingEmitterFields)?;
+            .ok_or(EmpLaunchError::MissingEmitterFields)?
+            * crate::arena::volley::BLOCK_SIZE;
+        let speed = profile
+            .force
+            .or(weapon.config.muzzle_velocity)
+            .filter(|speed| speed.is_finite() && *speed > 0.0)
+            .ok_or(EmpLaunchError::MissingEmitterFields)?
+            * crate::arena::volley::BLOCK_SIZE;
         let effect_time = action
             .get("effect_time")
             .and_then(serde_json::Value::as_f64)
@@ -187,6 +190,8 @@ pub(crate) fn from_emitter(
                 force: 0.0,
                 effect_time,
                 remaining: Duration::from_secs_f32(lifetime),
+                bounced: false,
+                steps: 0,
                 last_tick: now,
                 finished: false,
             },

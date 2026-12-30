@@ -8,6 +8,7 @@ use crate::trial_messages::{BlueprintBlock, BlueprintData};
 
 pub(super) struct SniperAction {
     pub frame: Vec<u8>,
+    pub session: u32,
     pub muzzle: [f32; 3],
     pub direction: [f32; 3],
     pub max_distance: Option<f32>,
@@ -130,13 +131,14 @@ pub(super) fn sniper_action(
     {
         extra.push(("button_aggregate".into(), value.into()));
     }
+    let session = session();
     let action = ActionRecord {
         action_type: raycast_action.as_bytes().to_vec(),
         attacker: owner,
         block_guid: weapon.block_guid,
         emit_guid: 0,
         target: 0,
-        session: session(),
+        session,
         // The saved samples contain per-use skill_id values, but the client
         // raycast path does not require one. Do not fabricate that identity.
         extra_args: pack(extra),
@@ -149,11 +151,13 @@ pub(super) fn sniper_action(
     Some(SniperAction {
         frame: crate::arena_messages::combat_action(&action)
             .expect("fixed raycast action is encodable"),
+        session,
         muzzle: position,
         direction,
         max_distance: weapon
             .config
             .max_distance
-            .filter(|distance| distance.is_finite() && *distance > 0.0),
+            .filter(|distance| distance.is_finite() && *distance > 0.0)
+            .map(|distance| distance * crate::arena::volley::BLOCK_SIZE),
     })
 }

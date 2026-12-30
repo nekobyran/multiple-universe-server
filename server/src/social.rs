@@ -5,7 +5,7 @@
 //! file. The host wires each returned body through its existing saved-frame
 //! sequencing and outbox.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::path::Path;
 
@@ -585,12 +585,24 @@ impl SocialStore {
     }
 }
 
+struct WaitingMessage {
+    id: String,
+    sender: u64,
+    text: String,
+}
+
+struct WaitingFeed {
+    room: u64,
+    visible: VecDeque<std::sync::Arc<WaitingMessage>>,
+}
+
 /// In-memory presence and routing around the persistent social store.
 pub struct SocialHub {
     store: SocialStore,
     online: BTreeMap<u64, SocialProfile>,
     last_lobby_chat: BTreeMap<u64, u64>,
     last_room_chat: BTreeMap<u64, u64>,
+    waiting_feeds: BTreeMap<u64, WaitingFeed>,
     mutes: Option<std::sync::Arc<MuteRegistry>>,
     penalties: Option<std::sync::Arc<PenaltyGate>>,
     chat_events: Vec<ChatEvent>,
@@ -603,6 +615,7 @@ impl SocialHub {
             online: BTreeMap::new(),
             last_lobby_chat: BTreeMap::new(),
             last_room_chat: BTreeMap::new(),
+            waiting_feeds: BTreeMap::new(),
             mutes: None,
             penalties: None,
             chat_events: Vec::new(),
@@ -656,6 +669,18 @@ impl SocialHub {
         std::mem::take(&mut self.chat_events)
     }
 
+    pub(crate) fn follow_waiting_room(&mut self, viewer: u64, room: u64) {
+        if !self.waiting_feeds.get(&viewer).is_some_and(|feed| feed.room == room) {
+            self.waiting_feeds.insert(viewer, WaitingFeed { room, visible: VecDeque::new() });
+        }
+    }
+
+    pub(crate) fn waiting_message(&self, room: u64, viewer: u64, sender: u64, id: &str) -> Option<String> {
+        let feed = self.waiting_feeds.get(&viewer).filter(|feed| feed.room == room)?;
+        feed.visible.iter().find(|record| record.id == id && record.sender == sender)
+            .map(|record| record.text.clone())
+    }
+
     pub fn online_guids(&self) -> Vec<u64> {
         self.online.keys().copied().collect()
     }
@@ -678,6 +703,15 @@ impl SocialHub {
 
     pub fn is_online(&self, guid: u64) -> bool {
         self.online.contains_key(&guid)
+    }
+
+    /// Change public fields without reconnecting, draining mail or publishing presence.
+    pub(crate) fn refresh_profile(&mut self, profile: SocialProfile) -> Result<(), SocialError> {
+        self.store.upsert_profile(&profile)?;
+        if let Some(current) = self.online.get_mut(&profile.guid) {
+            *current = profile;
+        }
+        Ok(())
     }
 
     /// Insert presence, publish online state and return the native sync frames
@@ -769,6 +803,7 @@ impl SocialHub {
         self.online.remove(&guid);
         self.last_lobby_chat.remove(&guid);
         self.last_room_chat.remove(&guid);
+        self.waiting_feeds.remove(&guid);
         let mut output = Vec::new();
         for friend in self.store.friends(guid)? {
             if self.online.contains_key(&friend) {
@@ -1144,11 +1179,37 @@ impl SocialHub {
             guid,
             messages::encode_chat_cooling_end(cool_end),
         )];
+        // Send a receipt only to members who also receive the native room frame.
+        // One shared copy of the validated message is kept for in-room reports.
+        let receipt = if let Some(room) = room_id {
+            let record = std::sync::Arc::new(WaitingMessage {
+                id: format!("waiting-{room}-{now}-{guid}"),
+                sender: guid,
+                text: info.msg.clone(),
+            });
+            let event = serde_json::json!({"__astracraft_private__":{
+                "event":"online_room_chat","room_id":room.to_string(),"message_id":record.id,
+                "from":guid.to_string(),"name":info.src_name,"message":record.text,"channel":CHANNEL_ROOM
+            }});
+            let frame = messages::encode_player_data(&event.to_string()).map_err(|_| SocialError::Malformed)?;
+            Some((room, record, frame))
+        } else {
+            None
+        };
         for recipient in recipients {
             if self.store.is_blocked(recipient, guid)? {
                 continue;
             }
             output.push(Outbound::new(recipient, body.clone()));
+            if let Some((room, record, frame)) = &receipt
+                && let Some(feed) = self.waiting_feeds.get_mut(&recipient).filter(|feed| feed.room == *room)
+            {
+                if feed.visible.len() == 200 {
+                    feed.visible.pop_front();
+                }
+                feed.visible.push_back(std::sync::Arc::clone(record));
+                output.push(Outbound::new(recipient, frame.clone()));
+            }
         }
         self.chat_events.push(ChatEvent::new(
             "lobby",

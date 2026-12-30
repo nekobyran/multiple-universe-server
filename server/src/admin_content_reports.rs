@@ -6,13 +6,16 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Extension, Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::admin::{AdminState, error, json_rejection, now_seconds};
-use crate::admin_api::{blocking, forbidden, parse_id, penalty_json, store_error};
+use crate::admin_api::{
+    blocking, ensure_penalty_target, forbidden, parse_id, penalty_json, penalty_target_error,
+    store_error, PenaltyTargetError,
+};
 use crate::admin_auth::Actor;
 use crate::admin_store::{self as store, StoreError};
 
@@ -21,6 +24,7 @@ pub(super) fn router() -> Router<Arc<AdminState>> {
         .route("/reports", get(reports).post(create_report))
         .route("/reports/{id}", get(report_detail).patch(update_report))
         .route("/reports/{id}/penalty", post(report_penalty))
+        .route("/reports/{id}/penalty/{penalty_id}", delete(revoke_report_penalty))
 }
 
 fn report_json(report: &store::Report) -> Value {
@@ -39,6 +43,40 @@ fn report_json(report: &store::Report) -> Value {
         "updated_at": report.updated_at,
         "total_for_player": report.total_for_player,
     })
+}
+
+fn report_json_with_penalty(
+    connection: &rusqlite::Connection,
+    report: &store::Report,
+    now: i64,
+) -> Result<Value, StoreError> {
+    let mut result = report_json(report);
+    if report.status != "resolved" {
+        return Ok(result);
+    }
+    let mut statement = connection.prepare(
+        "SELECT detail FROM admin_audit WHERE action='report.penalty' AND target=?1 ORDER BY id DESC",
+    )?;
+    let details = statement.query_map([format!("report:{}", report.id)], |row| row.get::<_, String>(0))?;
+    let mut ids = Vec::new();
+    for detail in details {
+        let value: Value = serde_json::from_str(&detail?)
+            .map_err(|_| StoreError::Invalid("report audit"))?;
+        let penalty_id = value.get("penalty_id").and_then(Value::as_i64)
+            .ok_or(StoreError::Invalid("report penalty"))?;
+        if !ids.contains(&penalty_id) {
+            ids.push(penalty_id);
+        }
+    }
+    drop(statement);
+    if !ids.is_empty() {
+        let penalties = store::list_penalties(connection, report.player_id, now)?;
+        result["penalties"] = Value::Array(ids.into_iter().map(|id| {
+            penalties.iter().find(|penalty| penalty.id == id)
+                .map_or_else(|| json!({"id":id, "missing":true}), |penalty| penalty_json(penalty, now))
+        }).collect());
+    }
+    Ok(result)
 }
 
 #[derive(Deserialize)]
@@ -68,15 +106,20 @@ async fn reports(
         ));
     }
     let status = query.status;
+    let now = now_seconds();
     let (items, total) = blocking(move || {
-        state.with_admin(|connection| {
-            store::list_reports(connection, status.as_deref(), offset, limit)
+        state.with_admin(|connection| -> Result<_, StoreError> {
+            let (reports, total) = store::list_reports(connection, status.as_deref(), offset, limit)?;
+            let items = reports.iter()
+                .map(|report| report_json_with_penalty(connection, report, now))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((items, total))
         })
     })
     .await?
     .map_err(store_error)?;
     Ok(Json(json!({
-        "items": items.iter().map(report_json).collect::<Vec<_>>(),
+        "items": items,
         "total": total,
         "statuses": store::REPORT_STATUSES,
     })))
@@ -91,10 +134,13 @@ async fn report_detail(
         return Err(forbidden("reports"));
     }
     let id = parse_id(&raw_id)?;
-    let report = blocking(move || state.with_admin(|connection| store::report(connection, id)))
+    let report = blocking(move || state.with_admin(|connection| {
+        let report = store::report(connection, id)?;
+        report_json_with_penalty(connection, &report, now_seconds())
+    }))
         .await?
         .map_err(store_error)?;
-    Ok(Json(report_json(&report)))
+    Ok(Json(report))
 }
 
 #[derive(Deserialize)]
@@ -125,8 +171,9 @@ async fn create_report(
     let role = actor.role;
     let report = blocking(move || {
         state.with_admin(|connection| -> Result<_, StoreError> {
+            let transaction = connection.transaction()?;
             let report = store::create_report(
-                connection,
+                &transaction,
                 player_id,
                 reporter,
                 &body.category,
@@ -135,7 +182,7 @@ async fn create_report(
                 now_seconds(),
             )?;
             store::audit(
-                connection,
+                &transaction,
                 &name,
                 role.as_str(),
                 "report.create",
@@ -143,6 +190,7 @@ async fn create_report(
                 &json!({ "player_id": player_id, "category": report.category }),
                 now_seconds(),
             )?;
+            transaction.commit()?;
             Ok(report)
         })
     })
@@ -173,8 +221,9 @@ async fn update_report(
     let role = actor.role;
     let report = blocking(move || {
         state.with_admin(|connection| -> Result<_, StoreError> {
+            let transaction = connection.transaction()?;
             let report = store::set_report_status(
-                connection,
+                &transaction,
                 id,
                 &body.status,
                 body.resolution.as_deref(),
@@ -182,7 +231,7 @@ async fn update_report(
                 now_seconds(),
             )?;
             store::audit(
-                connection,
+                &transaction,
                 &name,
                 role.as_str(),
                 "report.status",
@@ -190,6 +239,7 @@ async fn update_report(
                 &json!({ "status": report.status }),
                 now_seconds(),
             )?;
+            transaction.commit()?;
             Ok(report)
         })
     })
@@ -229,19 +279,19 @@ async fn report_penalty(
                 "duration_seconds must be positive or omitted",
             ));
         }
-        Some(seconds) => Some(now + seconds),
+        Some(seconds) => Some(now.checked_add(seconds).ok_or_else(|| {
+            error(StatusCode::BAD_REQUEST, "bad_request", "duration_seconds is too large")
+        })?),
         None => None,
     };
-    let name = actor.name;
-    let role = actor.role;
     let (penalty, report) = blocking(move || {
-        state.with_admin(|connection| -> Result<_, StoreError> {
+        state.with_admin(|connection| -> Result<_, PenaltyTargetError> {
             let transaction = connection.transaction()?;
             let report = store::report(&transaction, id)?;
-            let target_value = body.target_value.clone().or_else(|| {
-                (body.kind == "ban" && body.scope == "account")
-                    .then(|| report.player_id.to_string())
-            });
+            ensure_penalty_target(&transaction, &actor, report.player_id)?;
+            let target_value = crate::admin_api::penalty_destination(
+                &body.kind, &body.scope, body.target_value.as_deref(), report.player_id,
+            )?;
             let penalty = store::create_penalty(
                 &transaction,
                 Some(report.player_id),
@@ -249,7 +299,7 @@ async fn report_penalty(
                 &body.scope,
                 target_value.as_deref(),
                 body.reason.as_deref().unwrap_or(&report.content),
-                &name,
+                &actor.name,
                 now,
                 expires_at,
             )?;
@@ -259,13 +309,13 @@ async fn report_penalty(
                 id,
                 "resolved",
                 Some(&resolution),
-                &name,
+                &actor.name,
                 now,
             )?;
             store::audit(
                 &transaction,
-                &name,
-                role.as_str(),
+                &actor.name,
+                actor.role.as_str(),
                 "report.penalty",
                 &format!("report:{id}"),
                 &json!({ "penalty_id": penalty.id, "kind": penalty.kind, "scope": penalty.scope }),
@@ -276,11 +326,64 @@ async fn report_penalty(
         })
     })
     .await?
-    .map_err(store_error)?;
+    .map_err(penalty_target_error)?;
     Ok(Json(json!({
         "penalty": penalty_json(&penalty, now),
         "report": report_json(&report),
     })))
+}
+
+/// Revoke only a penalty recorded by this report's moderation transaction.
+async fn revoke_report_penalty(
+    State(state): State<Arc<AdminState>>,
+    Extension(actor): Extension<Actor>,
+    UrlPath((raw_id, raw_penalty_id)): UrlPath<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    if !actor.role.can_moderate_players() {
+        return Err(forbidden("reports"));
+    }
+    let id = parse_id(&raw_id)?;
+    let penalty_id = parse_id(&raw_penalty_id)?;
+    let now = now_seconds();
+    let name = actor.name;
+    let role = actor.role;
+    let report = blocking(move || {
+        state.with_admin(|connection| -> Result<_, StoreError> {
+            let transaction = connection.transaction()?;
+            let current = store::report(&transaction, id)?;
+            let linked = {
+                let mut statement = transaction.prepare(
+                    "SELECT detail FROM admin_audit WHERE action='report.penalty' AND target=?1",
+                )?;
+                let rows = statement.query_map([format!("report:{id}")], |row| row.get::<_, String>(0))?;
+                let mut linked = false;
+                for detail in rows {
+                    let value: Value = serde_json::from_str(&detail?)
+                        .map_err(|_| StoreError::Invalid("report audit"))?;
+                    if value.get("penalty_id").and_then(Value::as_i64) == Some(penalty_id) {
+                        linked = true;
+                        break;
+                    }
+                }
+                linked
+            };
+            if !linked || current.status != "resolved" {
+                return Err(StoreError::NotFound);
+            }
+            store::revoke_penalty(&transaction, penalty_id, now)?;
+            let resolution = format!("处罚 #{penalty_id} 已撤销");
+            let report = store::set_report_status(
+                &transaction, id, "resolved", Some(&resolution), &name, now,
+            )?;
+            store::audit(
+                &transaction, &name, role.as_str(), "report.penalty_revoke",
+                &format!("report:{id}"), &json!({"penalty_id":penalty_id}), now,
+            )?;
+            transaction.commit()?;
+            Ok(report)
+        })
+    }).await?.map_err(store_error)?;
+    Ok(Json(json!({"ok":true, "report":report_json(&report)})))
 }
 
 

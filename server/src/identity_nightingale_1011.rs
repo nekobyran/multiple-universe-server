@@ -13,7 +13,7 @@ use crate::arena::combat::{CombatCatalog, EquipmentControl, bomb_plane_flight, g
 use crate::arena::{ArenaRoom, MemberId, Participation, RoomId};
 use crate::arena_infinite::ArenaPhase;
 use crate::arena_skills;
-use crate::combat_skill_effects::{self, BuffEffect, EffectEventKind, Reapply, SkillFamily};
+use crate::combat_skill_effects::{self, BuffEffect, Reapply, SkillFamily};
 use crate::combat_skill_runtime::room_participants;
 use crate::combat_status::TeamScope;
 
@@ -162,20 +162,7 @@ impl IdentityCore {
             IdentityError::Protocol
         })?;
         state.last_tick = clock;
-        let mut frames = Vec::new();
-        for event in events {
-            if matches!(
-                event.kind,
-                EffectEventKind::Removed | EffectEventKind::Expired
-            ) {
-                state.origins.remove(&RoomBuffKey {
-                    target: event.target,
-                    type_id: event.type_id,
-                    skin_type: event.skin_type,
-                });
-            }
-            frames.push(event.frame());
-        }
+        let mut frames = state.finish_effects(events);
         let event = state
             .runtime
             .apply_participant_effect(&source, &source, &buff, Reapply::Refresh)

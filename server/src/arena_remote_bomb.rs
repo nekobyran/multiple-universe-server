@@ -5,8 +5,10 @@
 //! not an observed native action chain. That tank row contains the real 1041
 //! wheeled core; the catalog supplies its HP and mass. The recovered 30-second
 //! skill persistence is used as a private control timeout, without an
-//! automatic explosion. The recovered emitter force is interpreted as launch
-//! speed, and 300 scene units/s² is the existing private projectile gravity.
+//! automatic explosion. `component_weapon_robot_bomb` inherits the base
+//! emitter, so the recovered `force=15` and `max_distance=50000` become 150
+//! scene units/s and 500000 scene units. The 300 scene units/s² gravity is
+//! the existing private projectile policy.
 //!
 //! Flight reuses the project's `MunitionEngine` and scene sweep. A public
 //! reference for server-side segment collision is id Software's Quake III
@@ -186,8 +188,10 @@ pub(crate) fn prepare(
         return Err(RemoteBombError::MissingEmitter);
     }
     let speed = positive_f32(row.get("force").and_then(serde_json::Value::as_f64))
+        .map(|value| value * 10.0)
         .ok_or(RemoteBombError::MissingEmitter)?;
     let max_range = positive_f32(row.get("max_distance").and_then(serde_json::Value::as_f64))
+        .map(|value| value * 10.0)
         .ok_or(RemoteBombError::MissingEmitter)?;
     let lifetime = positive_f32(row.get("lasting_time").and_then(serde_json::Value::as_f64))
         .and_then(|value| Duration::try_from_secs_f32(value).ok())
@@ -202,7 +206,7 @@ pub(crate) fn prepare(
         .barrels
         .get(&block.id)
         .ok_or(RemoteBombError::MissingBarrel)?;
-    let index = usize::try_from(barrel.selected).map_err(|_| RemoteBombError::InvalidBarrel)?;
+    let index = barrel.selected_or_only().ok_or(RemoteBombError::InvalidBarrel)?;
     let position = *barrel
         .positions
         .get(index)

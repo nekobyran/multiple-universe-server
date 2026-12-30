@@ -8,9 +8,11 @@
 //! The held-weapon cadence is the existing private-server 250 ms pulse rule;
 //! no original-server interval is established by the available evidence.
 //!
-//! The original rows supply projectile radius 10, range 150, lifetime 10 s,
-//! muzzle speed 200 and the summon 2/9 lifetime and HP. Range is interpreted
-//! as scene units here. Selecting summon 2, placing its attachment at the
+//! The original emitter supplies projectile radius 10, 150-cell range,
+//! force 300 and lifetime 10 s. `component_weapon._bullet_shoot` converts
+//! force to 3000 scene units/s and `system/bullet.nxs` converts the range to
+//! 1500 scene units. The gravity-bomb rows carry no `inertia_scale`, so no
+//! host velocity is added. Selecting summon 2, placing its attachment at the
 //! collision point relative to the target pose and allowing five independent
 //! attachments per target are private-server choices. No target HP damage is
 //! inferred. Unknown builder shapes are not treated as known obstacles.
@@ -27,6 +29,7 @@ use parry3d_f64::shape::{Ball, Cuboid, Shape};
 
 use super::bomb_plane_flight::{alive, hostile, known_step};
 use super::{CombatCatalog, EquipmentControl, grid_position_key};
+use super::skill_emitter::SkillEmitter;
 use crate::arena::volley::{BLOCK_SIZE, block_world_position};
 use crate::arena::{ArenaRoom, MemberId, Participation};
 use crate::arena_geometry::ArenaGeometry;
@@ -53,6 +56,71 @@ pub(crate) fn owns_report(block_type: u32, weapon_type: u32, action: &[u8]) -> b
             || action.starts_with(b"damage_")
             || action.starts_with(b"balloon_attach_")
             || action == b"attr_subshield_3511010")
+}
+
+#[derive(Clone, Copy)]
+struct BalloonSpec {
+    action_name: &'static str,
+    range: f32,
+    emit_force: f32,
+    speed: f32,
+    life: Duration,
+    radius: f32,
+}
+
+fn action_spec(
+    catalog: &CombatCatalog,
+    weapon_type: u32,
+) -> Result<BalloonSpec, BalloonError> {
+    let action_name = match weapon_type {
+        3511010 => "emit_3511010",
+        3511011 => "emit_3511011",
+        _ => return Err(BalloonError::InvalidConfig),
+    };
+    let action = catalog
+        .actions
+        .get(action_name)
+        .ok_or(BalloonError::InvalidConfig)?;
+    if action.get("template").and_then(|v| v.as_str()) != Some("emit")
+        || action.get("client_perform").and_then(|v| v.as_u64()) != Some(1)
+        || action
+            .get("geom")
+            .and_then(|v| v.get("type"))
+            .and_then(|v| v.as_u64())
+            != Some(0)
+    {
+        return Err(BalloonError::InvalidConfig);
+    }
+    let number = |name: &str| {
+        action
+            .get(name)
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
+    let range =
+        number("max_distance").ok_or(BalloonError::InvalidConfig)? * crate::arena::volley::BLOCK_SIZE;
+    let emit_force = number("force").ok_or(BalloonError::InvalidConfig)?;
+    let speed = emit_force * crate::arena::volley::BLOCK_SIZE;
+    let life =
+        Duration::try_from_secs_f32(number("lasting_time").ok_or(BalloonError::InvalidConfig)?)
+            .map_err(|_| BalloonError::InvalidConfig)?;
+    let radius = action
+        .get("geom")
+        .and_then(|v| v.get("size"))
+        .and_then(|v| v.get(0))
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or(BalloonError::InvalidConfig)?;
+    Ok(BalloonSpec {
+        action_name,
+        range,
+        emit_force,
+        speed,
+        life,
+        radius,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -668,46 +736,7 @@ impl RoomBalloonBombs {
         {
             return Err(BalloonError::InvalidConfig);
         }
-        let (action_name, action) = match weapon.weapon_type_id {
-            3511010 => ("emit_3511010", catalog.actions.get("emit_3511010")),
-            _ => ("emit_3511011", catalog.actions.get("emit_3511011")),
-        };
-        let action = action.ok_or(BalloonError::InvalidConfig)?;
-        if action.get("template").and_then(|v| v.as_str()) != Some("emit")
-            || action.get("client_perform").and_then(|v| v.as_u64()) != Some(1)
-            || action
-                .get("geom")
-                .and_then(|v| v.get("type"))
-                .and_then(|v| v.as_u64())
-                != Some(0)
-        {
-            return Err(BalloonError::InvalidConfig);
-        }
-        let number = |name: &str| {
-            action
-                .get(name)
-                .and_then(|v| v.as_f64())
-                .map(|v| v as f32)
-                .filter(|v| v.is_finite() && *v > 0.0)
-        };
-        let range = number("max_distance").ok_or(BalloonError::InvalidConfig)?;
-        let emit_force = number("force").ok_or(BalloonError::InvalidConfig)?;
-        let life =
-            Duration::try_from_secs_f32(number("lasting_time").ok_or(BalloonError::InvalidConfig)?)
-                .map_err(|_| BalloonError::InvalidConfig)?;
-        let radius = action
-            .get("geom")
-            .and_then(|v| v.get("size"))
-            .and_then(|v| v.get(0))
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32)
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .ok_or(BalloonError::InvalidConfig)?;
-        let speed = weapon
-            .config
-            .muzzle_velocity
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .ok_or(BalloonError::InvalidConfig)?;
+        let spec = action_spec(catalog, weapon.weapon_type_id)?;
         if weapon.config.fuel().is_none() {
             return Err(BalloonError::InvalidConfig);
         }
@@ -738,19 +767,52 @@ impl RoomBalloonBombs {
         let origin = block_world_position(member.snapshot, hash);
         let direction = raw.map(|v| (f64::from(v) / norm) as f32);
         let skin_type = crate::arena_skills::block_skin_type(&member.plan, block_guid);
-        let expires_at = now.checked_add(life).ok_or(BalloonError::InvalidConfig)?;
+        self.insert_flight(
+            projectile_guid,
+            owner_guid,
+            block_guid,
+            hash,
+            weapon.weapon_type_id,
+            skin_type,
+            origin,
+            direction,
+            spec,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_flight(
+        &mut self,
+        projectile_guid: u64,
+        owner_guid: u64,
+        block_guid: u64,
+        block_hash: u32,
+        weapon_type: u32,
+        skin_type: u32,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        spec: BalloonSpec,
+        now: Instant,
+    ) -> Result<BalloonLaunch, BalloonError> {
+        if projectile_guid == 0 || self.flights.contains_key(&projectile_guid) {
+            return Err(BalloonError::DuplicateProjectile);
+        }
+        let expires_at = now
+            .checked_add(spec.life)
+            .ok_or(BalloonError::InvalidConfig)?;
         self.flights.insert(
             projectile_guid,
             Flight {
                 owner_guid,
                 block_guid,
-                weapon_type: weapon.weapon_type_id,
+                weapon_type,
                 skin_type,
                 position: origin,
                 direction,
-                speed,
-                radius,
-                range,
+                speed: spec.speed,
+                radius: spec.radius,
+                range: spec.range,
                 travelled: 0.0,
                 last_tick: now,
                 expires_at,
@@ -760,18 +822,59 @@ impl RoomBalloonBombs {
             projectile_guid,
             owner_guid,
             block_guid,
-            block_hash: hash,
-            weapon_type: weapon.weapon_type_id,
+            block_hash,
+            weapon_type,
             skin_type,
-            action_name,
+            action_name: spec.action_name,
             origin,
             direction,
-            speed,
-            emit_force,
-            radius,
-            range,
-            lifetime: life,
+            speed: spec.speed,
+            emit_force: spec.emit_force,
+            radius: spec.radius,
+            range: spec.range,
+            lifetime: spec.life,
         })
+    }
+
+    /// A robot shot uses the same validated emitter and flight body. Actor
+    /// survival, weapon resolution, cooldown and line of sight were checked by
+    /// the robot launch path before this room insertion.
+    pub(crate) fn launch_robot(
+        &mut self,
+        catalog: &CombatCatalog,
+        emitter: &SkillEmitter,
+        block_hash: u32,
+        now: Instant,
+    ) -> Result<BalloonLaunch, BalloonError> {
+        if emitter.guid == 0 || self.flights.contains_key(&emitter.guid) {
+            return Err(BalloonError::DuplicateProjectile);
+        }
+        let length = emitter
+            .direction
+            .iter()
+            .map(|value| value * value)
+            .sum::<f32>()
+            .sqrt();
+        if !length.is_finite()
+            || length <= f32::EPSILON
+            || !emitter.pose.pos.iter().all(|value| value.is_finite())
+        {
+            return Err(BalloonError::InvalidConfig);
+        }
+        let spec = action_spec(catalog, emitter.weapon_type)?;
+        let direction = emitter.direction.map(|value| value / length);
+        self.insert_flight(
+            emitter.guid,
+            emitter.owner,
+            emitter.block,
+            block_hash,
+            emitter.weapon_type,
+            emitter.skin,
+            emitter.pose.pos,
+            direction,
+            spec,
+            now,
+        )
     }
 
     /// Call once per room tick. Insert `created.placed` before broadcasting

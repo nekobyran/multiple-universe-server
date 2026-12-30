@@ -29,6 +29,7 @@ pub const MSG_SAVE_TANK: u16 = 3000;
 pub const MSG_CLOSE_WITHOUT_SAVE: u16 = 3005;
 /// Game4636 `s_stage_record_tank { plan:blueprint_data }`.
 pub const MSG_STAGE_RECORD_TANK: u16 = 4636;
+pub const MAX_DECALS_PER_VEHICLE: usize = 999;
 
 /// Game4650 includes one complete blueprint and its fixed 13-byte save tail.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +46,7 @@ pub struct SaveBlueprintRequest {
 pub enum BlueprintError {
     Truncated,
     TrailingBytes,
+    TooManyDecals,
 }
 
 impl fmt::Display for BlueprintError {
@@ -52,6 +54,7 @@ impl fmt::Display for BlueprintError {
         f.write_str(match self {
             Self::Truncated => "blueprint body is truncated or declares an impossible count",
             Self::TrailingBytes => "blueprint body has bytes after the last field",
+            Self::TooManyDecals => "a vehicle can carry at most 999 decals",
         })
     }
 }
@@ -261,6 +264,9 @@ pub fn decode_save_tank(payload: &[u8]) -> Result<(BlueprintData, u8), Blueprint
     let plan = read_blueprint(&mut reader, 14, read_block)?;
     let close_panel = reader.u8()?;
     reader.finish()?;
+    if plan.decal_plans.len() > MAX_DECALS_PER_VEHICLE {
+        return Err(BlueprintError::TooManyDecals);
+    }
     Ok((plan, close_panel))
 }
 
@@ -279,6 +285,9 @@ pub fn decode_save_blueprint(payload: &[u8]) -> Result<SaveBlueprintRequest, Blu
         use_mould_id: reader.u32()?,
     };
     reader.finish()?;
+    if request.blueprint.decal_plans.len() > MAX_DECALS_PER_VEHICLE {
+        return Err(BlueprintError::TooManyDecals);
+    }
     Ok(request)
 }
 

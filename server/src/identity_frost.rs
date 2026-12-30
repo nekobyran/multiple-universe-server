@@ -1,7 +1,7 @@
 //! Room target selection for the admitted 3411010 frost skill.
 //!
-//! The 0.6 s client state comes from `info_buff`. Its actual input effect,
-//! target selection and any slow or HP damage are not recovered. This private
+//! The 0.6 s client state comes from `info_buff`. The native motion states
+//! are projected onto individual modules, never the entire tank. This private
 //! server chooses a 35-unit sphere around the equipped block, matching the
 //! short-range distance already used by the firegun. All visible, eligible
 //! enemy vehicles within it receive the native state; no speed or damage is
@@ -10,7 +10,7 @@
 //! Existing Parry-backed line queries are reused without new dependencies:
 //! <https://github.com/dimforge/parry/blob/master/crates/parry3d/examples/solid_ray_cast3d.rs>.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use super::{
@@ -28,6 +28,78 @@ use crate::combat_skill_runtime::{RoomSkillParticipant, room_participants};
 use crate::combat_status::TeamScope;
 
 const FROST_TYPE: u32 = 3_411_010;
+
+// 34110100 follows the offline field implementation. The two tracker links
+// are private mappings to the corresponding addbuff actions, not captures.
+fn motion_type(parent: u32) -> Option<u32> {
+    match parent {
+        4120 => Some(41200),
+        4121 => Some(41210),
+        FROST_TYPE => Some(34_110_100),
+        _ => None,
+    }
+}
+
+fn motion_blocks(room: &ArenaRoom, catalog: &CombatCatalog, target: u64) -> BTreeSet<u64> {
+    room.members.values().find(|m| m.player.id.get() as u64 == target)
+        .map(|m| &m.health).or_else(|| room.bots.health(target))
+        .into_iter().flat_map(|health| health.values())
+        .filter(|b| b.hp > 0 && catalog.frost_motion_affected(b.block_type))
+        .map(|b| b.block_guid).collect()
+}
+
+impl RoomCombatBuffs {
+    fn frost_motion(&mut self, room: &ArenaRoom, catalog: &CombatCatalog,
+        event: &combat_skill_effects::EffectEvent, frames: &mut Vec<Vec<u8>>) {
+        use crate::combat_status::{encode_buff_add, encode_buff_del, encode_buff_refresh};
+        let Some(child) = motion_type(event.type_id) else { return };
+        let key = RoomBuffKey { target: event.target, type_id: event.type_id, skin_type: event.skin_type };
+        let live = motion_blocks(room, catalog, event.target);
+        let previous = self.frost_recipients.entry(key).or_default();
+        for &id in previous.difference(&live) {
+            frames.push(encode_buff_del(id, child, event.skin_type));
+        }
+        for &id in &live {
+            frames.push(if previous.contains(&id) {
+                encode_buff_refresh(id, child, event.remaining)
+            } else {
+                encode_buff_add(id, child, event.skin_type)
+            });
+        }
+        *previous = live;
+    }
+
+    pub(super) fn frost_snapshot(&self, room: &ArenaRoom, catalog: &CombatCatalog) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        for (key, recipients) in &self.frost_recipients {
+            let Some(child) = motion_type(key.type_id) else { continue };
+            for &id in recipients.intersection(&motion_blocks(room, catalog, key.target)) {
+                frames.push(crate::combat_status::encode_buff_add(id, child, key.skin_type));
+            }
+        }
+        frames
+    }
+
+    // All skills can advance the shared room clock, including smoke and healing.
+    pub(super) fn finish_effects(&mut self, events: impl IntoIterator<Item = combat_skill_effects::EffectEvent>)
+        -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        for event in events {
+            frames.push(event.frame());
+            if matches!(event.kind, EffectEventKind::Removed | EffectEventKind::Expired) {
+                let key = RoomBuffKey { target: event.target, type_id: event.type_id, skin_type: event.skin_type };
+                self.origins.remove(&key);
+                if let Some(child) = motion_type(event.type_id)
+                    && let Some(blocks) = self.frost_recipients.remove(&key)
+                {
+                    frames.extend(blocks.into_iter().map(|id|
+                        crate::combat_status::encode_buff_del(id, child, event.skin_type)));
+                }
+            }
+        }
+        frames
+    }
+}
 const PRIVATE_RADIUS: f32 = 35.0;
 
 pub(crate) fn manages(block_type: u32, weapon_type: u32) -> bool {
@@ -165,6 +237,90 @@ fn prepare(
 }
 
 impl IdentityCore {
+    /// Read the admitted emitter's contact branch. World overlaps, ultimate
+    /// shields and the 1004121 overlap-only variant have no direct addbuff.
+    pub(super) fn apply_tracker_impact(
+        &mut self,
+        room_id: RoomId,
+        source: crate::arena_infinite::DamageSource,
+        hit: &mut crate::arena::HitOutcome,
+        now: f64,
+    ) -> Result<(), IdentityError> {
+        let weapon = match source.weapon_type {
+            1_004_120 => 4120,
+            4122 => 4_004_122,
+            id if crate::arena::volley::tracker::is_tracker_weapon(id) => id,
+            _ => return Ok(()),
+        };
+        if crate::arena::combat::is_ult_shield_block(hit.block_type) {
+            return Ok(());
+        }
+        let actions = &self.config.combat.actions;
+        let emitter = actions.get(&format!("emit_{weapon}"));
+        let Some(branch) = emitter.and_then(|row| {
+            if hit.shield.is_some() {
+                row.get("shield_actions")
+            } else {
+                row.get("action")?.get("0")
+            }
+        }).and_then(|list| list.as_array()) else {
+            return Ok(());
+        };
+        let effects: Vec<_> = branch.iter().filter_map(|name| {
+            let action = actions.get(name.as_str()?)?;
+            if action.get("template")?.as_str()? != "addbuff" {
+                return None;
+            }
+            let id = u32::try_from(action.get("buff_type")?.as_u64()?).ok()?;
+            combat_skill_effects::official_buff_row(id)
+        }).collect();
+        if effects.is_empty() {
+            return Ok(());
+        }
+        let state = self.combat_buffs.entry(room_id).or_insert_with(|| RoomCombatBuffs::new(now));
+        let elapsed = (now - state.last_tick).max(0.0) as f32;
+        state.last_tick = now;
+        if elapsed > 0.0 {
+            self.advance_combat_buffs(room_id, elapsed)?;
+        }
+        let room = self.rooms.get(room_id).ok_or(IdentityError::WrongPhase)?;
+        let participants = room_participants(room);
+        let live = |guid| {
+            let mut actor = participants.iter().find(|p| p.guid == guid && p.alive).copied()?;
+            actor.team = Some(arena_skills::team_of(room, guid));
+            Some(actor)
+        };
+        let (Some(owner), Some(target)) = (live(source.player_id), live(hit.target)) else {
+            return Ok(());
+        };
+        let state = self.combat_buffs.get_mut(&room_id).ok_or(IdentityError::WrongPhase)?;
+        let mut frames = Vec::new();
+        let mut motion = Vec::new();
+        for row in effects {
+            let effect = BuffEffect {
+                family: SkillFamily::TrackerImpact,
+                type_id: row.type_id,
+                duration: row.last_time,
+                spec_perm: row.spec_perm,
+                skin_type: 0,
+                // Friendly-fire and immunity were checked by hit settlement.
+                team_scope: Some(TeamScope::Any),
+            };
+            if let Some(event) = state.runtime
+                .apply_participant_effect(&owner, &target, &effect, Reapply::Refresh)
+                .map_err(|_| IdentityError::Protocol)?
+            {
+                frames.push(event.frame());
+                state.frost_motion(room, &self.config.combat, &event, &mut motion);
+            }
+        }
+        frames.extend(motion);
+        // Carry both messages with the accepted hit so a detached reporter
+        // receives the same frames as observers, before the HP update.
+        hit.broadcast.splice(0..0, frames);
+        Ok(())
+    }
+
     /// Call only for the same block's successful Game3041/Game1047 pair.
     /// Return frames for the current requester and the normal peer broadcast.
     /// Existing timers are advanced here without sending to the temporarily
@@ -231,20 +387,7 @@ impl IdentityCore {
             .runtime
             .tick_room(room, elapsed)
             .map_err(|_| IdentityError::Protocol)?;
-        let mut frames = Vec::new();
-        for event in events {
-            if matches!(
-                event.kind,
-                EffectEventKind::Removed | EffectEventKind::Expired
-            ) {
-                state.origins.remove(&RoomBuffKey {
-                    target: event.target,
-                    type_id: event.type_id,
-                    skin_type: event.skin_type,
-                });
-            }
-            frames.push(event.frame());
-        }
+        let mut frames = state.finish_effects(events);
         for target in cast.targets {
             match state
                 .runtime
@@ -263,6 +406,7 @@ impl IdentityCore {
                         },
                     );
                     frames.push(event.frame());
+                    state.frost_motion(room, &self.config.combat, &event, &mut frames);
                 }
                 Ok(None) => {}
                 Err(error) => eprintln!(

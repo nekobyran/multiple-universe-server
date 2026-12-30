@@ -8,12 +8,23 @@ use serde::Deserialize;
 use crate::bot_ai::{HerculesCatalog, HerculesJetConfig};
 use crate::fields;
 
+#[path = "arena_ammunition.rs"]
+mod ammunition;
+#[path = "arena_hand_gun.rs"]
+pub(crate) mod hand_gun;
+use ammunition::AmmunitionState;
+
 #[path = "arena_combat_audit.rs"]
 mod audit;
 #[path = "arena_emp.rs"]
 mod emp;
 #[path = "arena_skill_plan.rs"]
 mod skill_plan;
+#[path = "arena_venture_bow.rs"]
+mod venture_bow;
+
+#[path = "arena_cast_phase.rs"]
+mod cast_phase;
 #[path = "arena_raycast_action.rs"]
 pub(crate) mod raycast;
 #[path = "arena_hitscan.rs"]
@@ -68,6 +79,10 @@ use crate::wheel_catalog::WheelSpec;
 /// Original block-address fields reserve bits30/31 for shield/melee flags.
 pub const BLOCK_POSITION_MASK: u32 = 0x3fff_ffff;
 
+/// info_lock_task uses metres. Mail 3245 explicitly supersedes the older
+/// 500 m skill rows for tracker, cluster, magnet, copy and guided weapons.
+pub(crate) const LONG_LOCK_RANGE: f32 = 1000.0 * crate::arena::volley::BLOCK_SIZE;
+
 /// `info_ult_skill.DATA` keys whose row has `is_ult=1`. These are weapon ids,
 /// exactly as consumed by `editor_utils.is_ult_skill(weapon_id)`.
 const RECOVERED_ULT_SKILL_IDS: &[u32] = &[
@@ -119,7 +134,7 @@ pub struct SkillConfig {
     pub flat_trajectory: Option<u8>,
     /// `info_skill.persistence` window of the emitter body, in seconds.
     pub persist_time: Option<f32>,
-    /// Time before the first held action, in seconds.
+    /// `info_skill.prepare_time` before the held weapon starts firing.
     pub prepare_time: Option<f32>,
     pub launch_time: Option<f32>,
     pub hover_height: Option<f32>,
@@ -128,9 +143,8 @@ pub struct SkillConfig {
     /// `info_skill.zeroing_distance`: the row's own sight-zeroing distance.
     pub zeroing_distance: Option<f32>,
     pub cd: Option<f32>,
-    /// `info_skill.interval`: the native fire cadence in seconds. Rows without
-    /// a cadence carry -1.0. The private server only gates the melee family,
-    /// whose rows have `interval: 1.0` and no `cd` at all.
+    /// Positive values specify the interval between shots of this block.
+    /// A negative value leaves the cadence to the weapon's own mechanism.
     pub interval: Option<f32>,
     /// `skill_armadillo` phase cooldowns. Phase 1 is the charge form, phase 2
     /// the launch; the launch row is the real jump cooldown.
@@ -213,6 +227,9 @@ pub struct CoreJumpConfig {
 pub struct EmitterProfile {
     /// `emit.force` or `raycast_emit.muzzle_velocity`.
     pub force: Option<f32>,
+    /// `emit.up_force`, the initial world-up velocity component used by
+    /// guided projectiles such as the tracker family and hive.
+    pub up_force: Option<f32>,
     /// `emit.custom_gravity`.
     pub gravity: Option<f32>,
     /// `emit.max_distance` or `raycast_emit.distance`.
@@ -221,6 +238,9 @@ pub struct EmitterProfile {
     pub lifetime: Option<f32>,
     /// `emit.geom.size` maximum, the recovered emitter envelope.
     pub blast_radius: Option<f32>,
+    /// `emit.geom.size[0]` of a type-0 projectile body: its collision sphere
+    /// radius, used for rolling rotation (never as an explosion radius).
+    pub collider_radius: Option<f32>,
     /// `emit.geom.type` (`0` projectile, `1` missile body, `3` mine).
     pub geom_type: Option<u32>,
     /// `emit.max_steering_v`, the native turn-rate cap of a powered body.
@@ -230,6 +250,8 @@ pub struct EmitterProfile {
     pub thrust: Option<f32>,
     pub drag: Option<f32>,
     pub mass: Option<f32>,
+    /// `emit.lift_coefficient`, consumed by the native bullet-steering tick.
+    pub lift_coefficient: Option<f32>,
     pub sync_prediction: bool,
     pub raycast: bool,
 }
@@ -241,6 +263,24 @@ impl SkillConfig {
     /// builds a HUD button from it, so activation has to use the same fallback.
     pub fn component(&self) -> Option<&str> {
         self.component.as_deref().or(self.skill_type.as_deref())
+    }
+
+    /// Resolve the Game1038 pulse without changing the equipped skill in
+    /// the payload. The 4004142 skill starts persist_4141. Its unused
+    /// numeric raycast_emit_4004142 points at the lower damage_4140 row.
+    pub(crate) fn held_ray_emitter(&self, weapon_type: u32) -> Option<u32> {
+        match (self.weapon_component.as_deref(), weapon_type) {
+            // Stage Gatlings without an emitter use the private visual fallback.
+            (Some("weapon_gatlin"), 5004040 | 5004042) => Some(4040),
+            (Some("weapon_gatlin"), _)
+            | (Some("weapon_hand_gun"), 4140 | 4141 | 4143 | 4144 | 5004141)
+            | (Some("weapon_firework"), 3612060) => Some(weapon_type),
+            _ => hand_gun::shared_ray(self),
+        }
+    }
+
+    pub(crate) fn held_ray(&self, weapon_type: u32) -> bool {
+        self.held_ray_emitter(weapon_type).is_some()
     }
 
     pub fn fuel(&self) -> Option<FuelRates> {
@@ -260,16 +300,23 @@ impl SkillConfig {
             .filter(|interval| interval.is_finite() && *interval > 0.0)
     }
 
-    /// Release-triggered cooldown. The 5004141 AI hand-gun row has no `cd`
-    /// value although its sibling hand-gun rows use 0.2 s; keep that value as
-    /// a compatibility fallback so a cancelled burst cannot refire instantly.
+    /// Automatic guns omit `interval` (`-1` in every recovered row) and use
+    /// the shared `info_skill_const` cadence instead. The small and large-gun
+    /// constants both equal 0.5 seconds in the original package.
+    pub(crate) fn auto_gun_interval(&self) -> Option<f32> {
+        is_auto_gun_skill(self)
+            .then(|| self.fire_cadence().unwrap_or(AUTO_GUN_SHOOT_INTERVAL))
+    }
+
+    /// Release-triggered cooldown. `component_weapon.get_cd` reads `cd_<phase>`
+    /// or `cd`, and defaults a missing field to zero. In particular 4142 and
+    /// 5004141 have no recovered cooldown, so the server must not invent the
+    /// 0.2 s value used by the sibling hand-gun rows.
     pub fn release_cooldown(&self) -> Option<f32> {
-        if self.delay_cd == 0 {
-            return None;
-        }
-        self.cd.or_else(|| {
-            (self.weapon_component.as_deref() == Some("weapon_hand_gun")).then_some(0.2)
-        })
+        (self.delay_cd != 0)
+            .then_some(self.cd)
+            .flatten()
+            .filter(|cooldown| cooldown.is_finite() && *cooldown > 0.0)
     }
 
     /// Weapon rows whose server body is traced directly by the native combat
@@ -291,6 +338,12 @@ impl SkillConfig {
                     | "weapon_railgun"
             )
         )
+    }
+
+    pub(crate) fn is_bomb_projector(&self) -> bool {
+        self.component() == Some("skill_bomb_projector")
+            && self.weapon_component.as_deref() == Some("weapon_projectile")
+            && self.skill_type.as_deref() != Some("skill_turret_bomb")
     }
 
     pub fn is_melee_attack(&self) -> bool {
@@ -323,23 +376,6 @@ impl SkillConfig {
         find(&self.start_action, &mut output);
         output
     }
-
-    fn ammunition(&self) -> Option<AmmunitionConfig> {
-        Some(AmmunitionConfig {
-            amount: u8::try_from(self.ammunition_amount?)
-                .ok()
-                .filter(|v| *v > 0)?,
-            interval: self
-                .ammunition_inc_interval
-                .filter(|interval| interval.is_finite() && *interval > 0.0)?,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct AmmunitionConfig {
-    amount: u8,
-    interval: f32,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -602,6 +638,7 @@ pub struct CombatCatalog {
     skills: BTreeMap<u32, SkillConfig>,
     skill_properties: BTreeMap<String, SkillProperty>,
     emp_silence_blocks: BTreeSet<u32>,
+    frost_motion_blocks: BTreeSet<u32>,
     damage: BTreeMap<u32, WeaponDamage>,
     pub actions: BTreeMap<String, serde_json::Value>,
     pub hercules: HerculesCatalog,
@@ -614,6 +651,11 @@ pub struct CombatCatalog {
     /// that only appear in overlap/persist/server rows, stay absent and keep
     /// the old 1033 path.
     direct_damage: BTreeMap<String, BTreeMap<u32, f32>>,
+    /// Action-level HP damage for staged weapons. The charged railgun publishes
+    /// one value for its pulse tier (`damage_3704010_1`) and a different one
+    /// for its final blast (`damage_3704010_3`), so the weapon-level row alone
+    /// cannot describe both.
+    action_damage: BTreeMap<String, WeaponDamage>,
 }
 
 /// One recovered `weapon_id -> HP damage` row. `damage_vs_module` fills
@@ -649,6 +691,23 @@ struct DamageContract {
     recovered: Vec<DamageEntry>,
     #[serde(default)]
     shield_damage: Vec<ShieldDamageEntry>,
+    #[serde(default)]
+    private_action_damage: Vec<ActionDamageEntry>,
+    #[serde(default)]
+    action_damage: Vec<ActionDamageEntry>,
+}
+
+/// One `action -> HP damage` row for a staged weapon. Shield damage keeps the
+/// concrete `attr_subshield_*` value when this row leaves it empty.
+#[derive(Deserialize)]
+struct ActionDamageEntry {
+    action: String,
+    damage_vs_module: u16,
+    damage_vs_core: u16,
+    #[serde(default)]
+    damage_vs_shield: Option<u16>,
+    #[serde(default)]
+    damage_vs_building: Option<u16>,
 }
 
 /// One `attr_subshield_<weapon id>` row. The native `shield_actions` action
@@ -687,12 +746,10 @@ pub struct EquippedWeapon {
     pub config: SkillConfig,
 }
 
-/// Recovered blast envelope of one bomb-projector shot. The catalog names no
-/// `bomb_range`/`blast_radius`/`damage_attenuation`; the only blast geometry
-/// present is the emit action's collider (`emit_4100.geom.size`), shared by
-/// 4100/4101/4004102/1004100/5004100/5004101. The private server applies a
-/// linear falloff across that recovered envelope because the native rows carry
-/// no attenuation curve of their own.
+/// Linear fit to one 4100 cross-tank sample (25.1258 units, 48 of 300 HP).
+/// The static rows only specify the six-unit body, not a damage radius.
+pub const GRENADE_BLAST_RADIUS: f32 = 30.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GrenadeBlast {
     pub radius: f32,
@@ -702,8 +759,9 @@ pub struct GrenadeBlast {
 ///
 /// The action is named by `info_skill.start_action`, targets `_att_id` (the
 /// shooter's own tank) and carries the push magnitude in `value`. Its `pos` and
-/// `dir` dependencies are `external,barrel_pos_skill` / `external,barrel_dir_skill`,
-/// so the impulse always runs opposite the barrel that fired.
+/// `dir` dependencies are `external,barrel_pos_skill` /
+/// `external,barrel_dir_skill`; the original action multiplies that positive
+/// muzzle direction by `value`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecoilImpulse {
     pub value: f32,
@@ -711,11 +769,12 @@ pub struct RecoilImpulse {
 
 impl GrenadeBlast {
     pub fn damage_at(&self, base: u16, distance: f32) -> u16 {
-        if base == 0 || !distance.is_finite() || distance < 0.0 || distance > self.radius {
+        if base == 0 || !distance.is_finite() || distance < 0.0 || distance >= self.radius {
             return 0;
         }
-        let scale = (1.0 - distance / self.radius).clamp(0.0, 1.0);
-        ((f32::from(base) * scale).round() as u16).max(1).min(base)
+        // Subtract before dividing so e.g. 300 at distance 10 is 200, not 199.
+        let radius = f64::from(self.radius);
+        (f64::from(base) * (radius - f64::from(distance)) / radius).floor() as u16
     }
 }
 
@@ -816,6 +875,9 @@ impl CombatCatalog {
     }
 
     fn fight_data(&self, garage_mode: u32, block_type: u32) -> Option<&BlockFightData> {
+        // The rotary extension uses the existing one-cell 2010 mass and HP.
+        // These are private extension values, not recovered rotary data.
+        let block_type = crate::arena::rotary::physical_template(block_type);
         self.overrides
             .get(&garage_mode)
             .and_then(|table| table.get(&block_type))
@@ -857,25 +919,30 @@ impl CombatCatalog {
             .map(Vec::as_slice)
     }
 
-    /// The same selected combat row used by `total_mass`, for one block.
+    /// Mass stored in the selected combat row, before mode physics.
     pub(crate) fn block_mass(&self, garage_mode: u32, block_type: u32) -> Option<f32> {
         self.fight_data(garage_mode, block_type).map(|row| row.mass)
     }
 
-    /// Sum the equipped blocks' recovered mass for the private physics body.
-    /// Garage overrides select the entire row, as with HP and weapon config.
+    /// Selected mode rows already carry their recovered absolute masses.
+    /// Blocks absent from a mode table, such as stage-only variants, keep
+    /// their base mass instead of inheriting an invented multiplier.
+    pub(crate) fn physics_mass(&self, garage_mode: u32, block_type: u32) -> Option<f32> {
+        self.block_mass(garage_mode, block_type)
+    }
+
+    /// Sum in double precision so the grid traversal order does not change
+    /// a wire mass such as 442.4 by a float32 step.
     pub fn total_mass(
         &self,
         garage_mode: u32,
         plan: &crate::trial_messages::BlueprintData,
     ) -> Result<f32, CombatError> {
-        plan.plan.iter().try_fold(0.0, |total, block| {
-            Ok(total
-                + self
-                    .fight_data(garage_mode, block.block_type)
-                    .ok_or(CombatError)?
-                    .mass)
-        })
+        let mut total = 0.0_f64;
+        for block in &plan.plan {
+            total += f64::from(self.physics_mass(garage_mode, block.block_type).ok_or(CombatError)?);
+        }
+        Ok(total as f32)
     }
 
     /// Original BlockCombat initializes both max_hp and hp directly from the
@@ -1070,6 +1137,10 @@ impl CombatCatalog {
                 if let Some(row) = self.fight_data(garage_mode, type_id) {
                     mass = row.mass;
                     max_hp = row.max_hp;
+                    let mode_attack = row
+                        .weapon_id
+                        .and_then(|id| self.skills.get(&id))
+                        .is_some_and(is_attack_skill);
                     match self.total_mass(garage_mode, &plan) {
                         Ok(total) if total > 0.0 => {}
                         _ => reasons.push(format!("mass {garage_mode}/{type_id}")),
@@ -1078,7 +1149,7 @@ impl CombatCatalog {
                         Ok(health) if health.values().all(|block| block.max_hp > 0) => {}
                         _ => reasons.push(format!("hp {garage_mode}/{type_id}")),
                     }
-                    if attack {
+                    if mode_attack {
                         for (control, label) in [
                             (EquipmentControl::Player, "manual"),
                             (EquipmentControl::AutonomousRobot, "robot"),
@@ -1093,14 +1164,14 @@ impl CombatCatalog {
                             }
                         }
                     }
-                    if let Some(wheel_id) = base_row.wheel_id {
+                    if let Some(wheel_id) = row.wheel_id {
                         if crate::wheel_catalog::lookup(wheel_id).is_none() {
                             reasons.push(format!("wheel_spec {garage_mode}/{type_id}/{wheel_id}"));
                         }
                         if self.wheel_profile(garage_mode, type_id).is_none() {
                             reasons.push(format!("wheel_profile {garage_mode}/{type_id}"));
                         }
-                        for &skin in base_row.wheel_pos.keys() {
+                        for &skin in row.wheel_pos.keys() {
                             if self
                                 .wheel_positions(garage_mode, type_id, skin)
                                 .is_none_or(|points| points.is_empty())
@@ -1232,6 +1303,12 @@ impl CombatCatalog {
                 }
             }
         }
+        hand_gun::bind_player_profiles(
+            &mut skills,
+            &mut damage,
+            &data.base_block_data,
+            data.garage_block_overrides.get(&13),
+        );
         if !damage.contains_key(&1_004_121) {
             damage.insert(1_004_121, P1_1004121_DAMAGE);
             if let Some(skill) = skills.get_mut(&1_004_121) {
@@ -1250,6 +1327,22 @@ impl CombatCatalog {
         let mut actions = data.actions;
         actions.remove("damage_3204020_0");
         let direct_damage = classify_direct_damage(&actions);
+        let mut action_damage: BTreeMap<String, WeaponDamage> = BTreeMap::new();
+        // The verified action profile takes precedence over any private
+        // calibration for a variant that was subsequently recovered.
+        for entry in damage_contract.private_action_damage.into_iter()
+            .chain(damage_contract.action_damage)
+        {
+            action_damage.insert(
+                entry.action,
+                WeaponDamage {
+                    damage_vs_module: entry.damage_vs_module,
+                    damage_vs_core: entry.damage_vs_core,
+                    damage_vs_shield: entry.damage_vs_shield,
+                    damage_vs_building: entry.damage_vs_building,
+                },
+            );
+        }
         let mut shield: BTreeMap<u32, u16> = BTreeMap::new();
         for entry in damage_contract.shield_damage {
             shield.insert(entry.weapon_id, entry.damage_vs_shield);
@@ -1270,6 +1363,10 @@ impl CombatCatalog {
             garage_names: data.garage_fight_names,
             skills,
             skill_properties: data.skill_properties,
+            frost_motion_blocks: data.block_buff_category_groups.iter()
+                .filter(|g| g.categories.iter().any(|tag| matches!(tag, 6 | 10 | 12)))
+                .flat_map(|g| g.block_types.iter().copied())
+                .collect(),
             emp_silence_blocks: data
                 .block_buff_category_groups
                 .into_iter()
@@ -1282,6 +1379,7 @@ impl CombatCatalog {
             actions,
             hercules: HerculesCatalog::from_json(input)?,
             shield,
+            action_damage,
             direct_damage,
         })
     }
@@ -1289,6 +1387,10 @@ impl CombatCatalog {
     /// Categories accepted by the recovered `[6, 9]` EMP child buff rows.
     pub(crate) fn emp_silence_affected(&self, block_type: u32) -> bool {
         self.emp_silence_blocks.contains(&block_type)
+    }
+
+    pub(crate) fn frost_motion_affected(&self, block_type: u32) -> bool {
+        self.frost_motion_blocks.contains(&block_type)
     }
 
     /// Resolve the logical weapon for a block from the recovered rows.
@@ -1309,6 +1411,17 @@ impl CombatCatalog {
             .overrides
             .get(&garage_mode)
             .and_then(|table| table.get(&block_type));
+        if garage.is_some_and(|row| {
+            row.weapon_id.is_none() && row.ai_weapon_id.is_none()
+        }) && base.is_some_and(|row| {
+            row.weapon_id.is_some() || row.ai_weapon_id.is_some()
+        }) {
+            // The selected original fight row explicitly removes both weapon
+            // ids (race/football 3211030). Do not resurrect the base weapon or
+            // the block's same-numbered skill through the compatibility
+            // fallback below.
+            return None;
+        }
         let own = self.skills.contains_key(&block_type).then_some(block_type);
         let candidates = match control {
             EquipmentControl::Player | EquipmentControl::ControlledRobot => [
@@ -1408,6 +1521,14 @@ impl CombatCatalog {
         self.damage.get(&weapon_id).copied()
     }
 
+    /// HP damage for one exact staged action, e.g. the railgun pulse versus
+    /// its final blast. Private calibrations are listed separately in the table.
+    pub fn action_damage(&self, action: &[u8]) -> Option<WeaponDamage> {
+        std::str::from_utf8(action)
+            .ok()
+            .and_then(|name| self.action_damage.get(name).copied())
+    }
+
     /// Absolute shield value consumed by one hit of `weapon_id`, recovered
     /// from the client's `attr_subshield_<weapon id>` action row.
     pub fn shield_damage(&self, weapon_id: u32) -> Option<u16> {
@@ -1424,7 +1545,8 @@ impl CombatCatalog {
     ///    (`raycast_emit_<id>` / `fake_raycast_emit_<id>` / `emit_<id>`) when
     ///    they name one unique value. `damage_4004042` carries no list of its
     ///    own but resolves `raycast_emit_4004042 -> attr_subshield_4040` (66);
-    ///    emitters that disagree (`1062`: 300 vs 330) stay unresolved;
+    ///    server-performed emitters take precedence (1062 uses 330).
+    ///    Conflicting values within the chosen group stay unresolved.
     /// 3. `attr_subshield_<id>[_<tier>]`, which keeps the charged
     ///    `damage_3104010_0..3` tiers (150/200/300/1000).
     pub fn shield_damage_for_action(&self, action_type: &[u8]) -> Option<u16> {
@@ -1548,6 +1670,15 @@ impl CombatCatalog {
             .map(str::to_owned)
     }
 
+    /// The first 1022 group carries the direct action. Blocks lost to the
+    /// overlap use the unnumbered drop action on the same projector.
+    pub(crate) fn grenade_radial_action<'a>(&self, action: &'a str) -> &'a str {
+        action.strip_suffix("_0")
+            .filter(|name| self.actions.contains_key(*name)
+                && self.grenade_blast(name.as_bytes()).is_some())
+            .unwrap_or(action)
+    }
+
     /// Resolve the blast profile named by a native `damage_<weapon type>`
     /// action. A missing profile is not an error: callers keep the original
     /// single-block projectile settlement.
@@ -1565,9 +1696,14 @@ impl CombatCatalog {
         {
             return None;
         }
-        Some(GrenadeBlast {
-            radius: self.blast_radius(skill)?,
-        })
+        // The turret-bomb variant 12030 is a separate skill type whose row
+        // still names the shared component; keep its old recovered envelope.
+        let radius = if skill.skill_type.as_deref() == Some("skill_turret_bomb") {
+            self.blast_radius(skill)?
+        } else {
+            GRENADE_BLAST_RADIUS
+        };
+        Some(GrenadeBlast { radius })
     }
 
     /// Recovered 1091 铠鼠 launch. The action row `core_force_<type_id>` is
@@ -1624,32 +1760,49 @@ impl CombatCatalog {
     }
 
     /// Action ids named by one skill row's `start_action`, in table order.
-    fn start_action_ids(skill: &SkillConfig) -> Vec<&str> {
-        fn append<'a>(value: &'a serde_json::Value, output: &mut Vec<&'a str>) {
-            match value {
-                serde_json::Value::String(action) => output.push(action.as_str()),
-                serde_json::Value::Array(items) => {
-                    for item in items {
-                        append(item, output);
-                    }
+    fn collect_action_ids<'a>(value: &'a serde_json::Value, output: &mut Vec<&'a str>) {
+        match value {
+            serde_json::Value::String(action) => output.push(action.as_str()),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    Self::collect_action_ids(item, output);
                 }
-                serde_json::Value::Object(items) => {
-                    for item in items.values() {
-                        append(item, output);
-                    }
-                }
-                _ => {}
             }
+            serde_json::Value::Object(items) => {
+                for item in items.values() {
+                    Self::collect_action_ids(item, output);
+                }
+            }
+            _ => {}
         }
+    }
+
+    fn start_action_ids(skill: &SkillConfig) -> Vec<&str> {
         let mut output = Vec::new();
         match &skill.start_action {
             serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-                append(&skill.start_action, &mut output);
+                Self::collect_action_ids(&skill.start_action, &mut output);
             }
             serde_json::Value::String(action) => output.push(action.as_str()),
             _ => {}
         }
         output
+    }
+
+    /// Start actions for an uncharged input. Charging weapons store their
+    /// complete zero-to-full graph under keys `"0"` through `"3"`; a
+    /// server-owned robot has no charge level in its fire intent and uses
+    /// tier zero, whose action has no recoil. Flattening every tier would
+    /// incorrectly pick the first later recoil row.
+    fn initial_action_ids(skill: &SkillConfig) -> Vec<&str> {
+        if let serde_json::Value::Object(phases) = &skill.start_action
+            && let Some(initial) = phases.get("0")
+        {
+            let mut output = Vec::new();
+            Self::collect_action_ids(initial, &mut output);
+            return output;
+        }
+        Self::start_action_ids(skill)
     }
 
     /// Recovered emitter rows named by one skill, in start-action order.
@@ -1673,76 +1826,102 @@ impl CombatCatalog {
             action_ids.push(format!("emit_{type_id}"));
         }
         for id in action_ids {
-            let Some(action) = self.actions.get(&id) else {
-                continue;
-            };
-            let Some(template) = action.get("template").and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            let raycast = match template {
-                "emit" => false,
-                "raycast_emit" => true,
-                _ => continue,
-            };
-            let number = |key: &str| {
-                action
-                    .get(key)
-                    .and_then(serde_json::Value::as_f64)
-                    .map(|value| value as f32)
-                    .filter(|value| value.is_finite())
-            };
-            let force = if raycast {
-                number("muzzle_velocity")
-            } else {
-                number("force")
-            };
-            let max_range = if raycast {
-                number("distance")
-            } else {
-                number("max_distance")
-            };
-            let blast_radius = action
-                .get("geom")
-                .and_then(|geom| geom.get("size"))
-                .and_then(serde_json::Value::as_array)
-                .and_then(|size| {
-                    size.iter()
-                        .filter_map(serde_json::Value::as_f64)
-                        .map(|value| value as f32)
-                        .reduce(f32::max)
-                })
-                .filter(|value| *value > 0.0);
-            let geom_type = action
-                .get("geom")
-                .and_then(|geom| geom.get("type"))
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok());
-            if force.is_none()
-                && max_range.is_none()
-                && blast_radius.is_none()
-                && number("lasting_time").is_none()
+            if let Some(profile) = self
+                .actions
+                .get(&id)
+                .and_then(Self::emitter_profile_from_action)
             {
-                continue;
+                output.push(profile);
             }
-            output.push(EmitterProfile {
-                force: force.filter(|value| *value > 0.0),
-                gravity: number("custom_gravity").filter(|value| *value >= 0.0),
-                max_range: max_range.filter(|value| *value > 0.0),
-                lifetime: number("lasting_time").filter(|value| *value > 0.0),
-                blast_radius,
-                geom_type,
-                max_steering_v: number("max_steering_v").filter(|value| *value > 0.0),
-                thrust: number("thrust").filter(|value| *value > 0.0),
-                drag: number("drag_coefficient").filter(|value| *value > 0.0),
-                mass: number("mass").filter(|value| *value > 0.0),
-                sync_prediction: action
-                    .get("sync_prediction")
-                    .and_then(serde_json::Value::as_u64)
-                    == Some(1),
-                raycast,
-            });
         }
         output
+    }
+
+    /// Parse one exact emitter action row. This is used when a mode variant
+    /// borrows another row's action, such as 3104021/3104022 using
+    /// `emit_3104020`.
+    pub fn emitter_profile_for_action(&self, action_id: &str) -> Option<EmitterProfile> {
+        self.actions
+            .get(action_id)
+            .and_then(Self::emitter_profile_from_action)
+    }
+
+    fn emitter_profile_from_action(action: &serde_json::Value) -> Option<EmitterProfile> {
+        let template = action.get("template").and_then(serde_json::Value::as_str)?;
+        let raycast = match template {
+            "emit" => false,
+            "raycast_emit" => true,
+            _ => return None,
+        };
+        let number = |key: &str| {
+            action
+                .get(key)
+                .and_then(serde_json::Value::as_f64)
+                .map(|value| value as f32)
+                .filter(|value| value.is_finite())
+        };
+        let force = if raycast {
+            number("muzzle_velocity")
+        } else {
+            number("force")
+        };
+        let max_range = if raycast {
+            number("distance")
+        } else {
+            number("max_distance")
+        };
+        let blast_radius = action
+            .get("geom")
+            .and_then(|geom| geom.get("size"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|size| {
+                size.iter()
+                    .filter_map(serde_json::Value::as_f64)
+                    .map(|value| value as f32)
+                    .reduce(f32::max)
+            })
+            .filter(|value| *value > 0.0);
+        let geom_type = action
+            .get("geom")
+            .and_then(|geom| geom.get("type"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok());
+        let collider_radius = action
+            .get("geom")
+            .filter(|geom| geom.get("type").and_then(serde_json::Value::as_u64) == Some(0))
+            .and_then(|geom| geom.get("size"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|size| size.first())
+            .and_then(serde_json::Value::as_f64)
+            .map(|value| value as f32)
+            .filter(|value| value.is_finite() && *value > 0.0);
+        if force.is_none()
+            && max_range.is_none()
+            && blast_radius.is_none()
+            && number("lasting_time").is_none()
+        {
+            return None;
+        }
+        Some(EmitterProfile {
+            force: force.filter(|value| *value > 0.0),
+            up_force: number("up_force").filter(|value| *value >= 0.0),
+            gravity: number("custom_gravity").filter(|value| *value >= 0.0),
+            max_range: max_range.filter(|value| *value > 0.0),
+            lifetime: number("lasting_time").filter(|value| *value > 0.0),
+            blast_radius,
+            collider_radius,
+            geom_type,
+            max_steering_v: number("max_steering_v").filter(|value| *value > 0.0),
+            thrust: number("thrust").filter(|value| *value > 0.0),
+            drag: number("drag_coefficient").filter(|value| *value > 0.0),
+            mass: number("mass").filter(|value| *value > 0.0),
+            lift_coefficient: number("lift_coefficient").filter(|value| *value >= 0.0),
+            sync_prediction: action
+                .get("sync_prediction")
+                .and_then(serde_json::Value::as_u64)
+                == Some(1),
+            raycast,
+        })
     }
 
     /// First recovered emitter row of one skill.
@@ -1770,7 +1949,14 @@ impl CombatCatalog {
     /// `overlap_5104010_3` do not use the generated `damage_<type>_0` form.
     pub(crate) fn emitter_hit_action_id(&self, emitter: &str, block_type: u32) -> Option<String> {
         let action = self.actions.get(emitter)?;
-        let damage_prefix = format!("damage_{block_type}");
+        // The AI survival projector actually invokes damage_1004100_0
+        // before its overlap, not the similarly numbered 5004101 damage.
+        let direct = if (emitter, block_type) == ("emit_5004101", 5_004_101) {
+            1_004_100
+        } else {
+            block_type
+        };
+        let damage_prefix = format!("damage_{direct}");
         let mut output = None;
         fn scan(value: &serde_json::Value, output: &mut Option<String>, damage_prefix: &str) {
             match value {
@@ -1794,6 +1980,13 @@ impl CombatCatalog {
             }
         }
         scan(action.get("action")?, &mut output, &damage_prefix);
+        // The player variant has only an overlap on hull contact. Use its
+        // damage action for drops and the radial profile, without a direct hit.
+        if output.as_deref() == Some("overlap_5004100")
+            && self.actions.contains_key("damage_5004100")
+        {
+            return Some("damage_5004100".into());
+        }
         output
     }
 
@@ -1807,12 +2000,27 @@ impl CombatCatalog {
 
     /// Recovered recoil of one equipped weapon.
     ///
-    /// Only the official start-action row is used: `template == "recoil"`,
-    /// `target == "_att_id"` and `value > 0`. Rows that name no recoil action
-    /// (gatlin, firegun, bomb projector variants without `recoil_*`) stay at an
-    /// empty result instead of receiving an invented impulse.
+    /// An explicit `recoil_*` start action wins. Several held or tiered
+    /// weapons instead carry the same positive impulse directly on the
+    /// `raycast_emit` or `emit` row they execute. In particular 4041,
+    /// 4004042, 1004042, 3304010/3304011 and 1204041 have no standalone
+    /// `recoil_*` row. Resolve their actual ray or emitter action so a
+    /// server-owned robot does not lose recoil that the native client applies.
+    /// The base 4040 row really has no recoil value and remains empty.
     pub fn recoil(&self, weapon: &EquippedWeapon) -> Option<RecoilImpulse> {
-        Self::start_action_ids(&weapon.config)
+        let inline = |action_id: &str| -> Option<RecoilImpulse> {
+            let action = self.actions.get(action_id)?;
+            if !matches!(
+                action.get("template").and_then(serde_json::Value::as_str),
+                Some("recoil" | "raycast_emit" | "emit")
+            ) {
+                return None;
+            }
+            let value = action.get("value").or_else(|| action.get("recoil"));
+            let value = value.and_then(serde_json::Value::as_f64)? as f32;
+            (value.is_finite() && value > 0.0).then_some(RecoilImpulse { value })
+        };
+        let explicit = Self::initial_action_ids(&weapon.config)
             .into_iter()
             .find_map(|id| {
                 let action = self.actions.get(id)?;
@@ -1824,25 +2032,70 @@ impl CombatCatalog {
                 }
                 let value = action.get("value").and_then(serde_json::Value::as_f64)? as f32;
                 (value.is_finite() && value > 0.0).then_some(RecoilImpulse { value })
-            })
+            });
+        if explicit.is_some() {
+            return explicit;
+        }
+        // Read recoil from the same ray that is actually broadcast.
+        let ray = weapon.config.held_ray_emitter(weapon.weapon_type_id)
+            .unwrap_or(weapon.weapon_type_id);
+        if let Some(recoil) = inline(&format!("raycast_emit_{ray}")) {
+            return Some(recoil);
+        }
+        if let Some(recoil) = self
+            .emitter_action_id_for(&weapon.config)
+            .and_then(inline)
+        {
+            return Some(recoil);
+        }
+        // Tracker, cluster, bomb-drone and magnet skill rows have no
+        // `start_action`, and their `emit_*` rows keep `recoil` empty, yet
+        // the original table gives each weapon its own standalone
+        // `recoil_<weapon_id>` action (500, target `_att_id`, barrel-relative
+        // position and direction). The base 4040 raycast explicitly has no
+        // recoil and is deliberately outside this family fallback.
+        if matches!(
+            weapon.config.skill_type.as_deref(),
+            Some("skill_tracker" | "skill_cluster_bomb" | "skill_bomb_drone" | "skill_magnet")
+        ) {
+            let standalone = |action_id: String| -> Option<RecoilImpulse> {
+                let action = self.actions.get(&action_id)?;
+                if action.get("template").and_then(serde_json::Value::as_str) != Some("recoil")
+                    || action.get("target").and_then(serde_json::Value::as_str)
+                        != Some("_att_id")
+                {
+                    return None;
+                }
+                let value = action.get("value").and_then(serde_json::Value::as_f64)? as f32;
+                (value.is_finite() && value > 0.0).then_some(RecoilImpulse { value })
+            };
+            if let Some(recoil) = standalone(format!("recoil_{}", weapon.weapon_type_id)) {
+                return Some(recoil);
+            }
+            if let Some(recoil) = weapon
+                .config
+                .type_id
+                .and_then(|id| standalone(format!("recoil_{id}")))
+            {
+                return Some(recoil);
+            }
+        }
+        None
     }
 
     /// Velocity change of one recoil action, for a server-authoritative tank.
     ///
-    /// The recovered row carries a force magnitude (`value`) and the barrel
-    /// direction, nothing else. The server therefore applies it as a force of
-    /// `value * force_unit` for the single frame that fired, divided by the
-    /// tank mass, i.e. the same Newtonian conversion the recovered jet force
-    /// rows use. `force_unit` is the private physics scale (10 scene units per
-    /// table unit, matching `TANK_LEN_SCALE`).
+    /// Game1038 carries the positive muzzle direction. The native recoil
+    /// action negates its computed force vector at the call to append_force
+    /// (offset 208), matching both the recorded shooter motion in Game1028
+    /// and the LAN grenade and sniper implementations. Apply this sign only
+    /// to server-owned physics, never to the player's action payload.
     pub fn recoil_velocity(
         recoil: RecoilImpulse,
         mass: f32,
         direction: [f32; 3],
-        dt: f32,
-        force_unit: f32,
     ) -> [f32; 3] {
-        if !(mass.is_finite() && mass > 0.0) || !dt.is_finite() || dt <= 0.0 {
+        if !(mass.is_finite() && mass > 0.0) {
             return [0.0; 3];
         }
         let length = direction
@@ -1853,8 +2106,268 @@ impl CombatCatalog {
         if !length.is_finite() || length <= 0.0 {
             return [0.0; 3];
         }
-        let magnitude = recoil.value * force_unit / mass * dt;
-        std::array::from_fn(|axis| -(direction[axis] / length) * magnitude)
+        let magnitude = -recoil.value / mass;
+        std::array::from_fn(|axis| (direction[axis] / length) * magnitude)
+    }
+
+    /// Angular velocity applied by the same barrel-point recoil impulse.
+    ///
+    /// `recoil.Action._perform` appends the impulse at `barrel_pos_skill`.
+    /// The translational helper above integrates the impulse at the mass
+    /// center. This companion supplies the missing torque `r x J`, expressed
+    /// through the blueprint's diagonal inertia and rotated back to world
+    /// space. `action_point` is a world position; `vehicle_position` is the
+    /// blueprint origin in world space; `mass_center` stays in the blueprint's
+    /// ten-unit scene coordinates. Server-owned robots have no
+    /// client-synchronised barrel socket, so the caller supplies the installed
+    /// gun position as the action point.
+    pub fn recoil_angular_velocity(
+        recoil: RecoilImpulse,
+        direction: [f32; 3],
+        action_point: [f32; 3],
+        vehicle_position: [f32; 3],
+        mass_center: [f32; 3],
+        inertia: [f32; 3],
+        rotation: [f32; 4],
+    ) -> [f32; 3] {
+        let finite3 = |value: [f32; 3]| value.iter().all(|axis| axis.is_finite());
+        if !finite3(direction)
+            || !finite3(action_point)
+            || !finite3(vehicle_position)
+            || !finite3(mass_center)
+            || !finite3(inertia)
+            || !rotation.iter().all(|value| value.is_finite())
+            || inertia
+                .iter()
+                .any(|value| !value.is_finite() || *value <= f32::EPSILON)
+        {
+            return [0.0; 3];
+        }
+        let direction_length = direction.iter().map(|value| value * value).sum::<f32>().sqrt();
+        let rotation_length = rotation.iter().map(|value| value * value).sum::<f32>().sqrt();
+        if !direction_length.is_finite()
+            || direction_length <= f32::EPSILON
+            || !rotation_length.is_finite()
+            || rotation_length <= f32::EPSILON
+        {
+            return [0.0; 3];
+        }
+        let unit_direction = direction.map(|value| value / direction_length);
+        let impulse = unit_direction.map(|value| -value * recoil.value);
+        let relative_action =
+            std::array::from_fn(|axis| action_point[axis] - vehicle_position[axis]);
+        let unit_rotation = rotation.map(|value| value / rotation_length);
+        let inverse_rotation = [
+            -unit_rotation[0],
+            -unit_rotation[1],
+            -unit_rotation[2],
+            unit_rotation[3],
+        ];
+        let action_local = rotate_quaternion_vector(inverse_rotation, relative_action);
+        let lever_local: [f32; 3] =
+            std::array::from_fn(|axis| action_local[axis] - mass_center[axis]);
+        let impulse_local = rotate_quaternion_vector(inverse_rotation, impulse);
+        let torque_local = [
+            lever_local[1] * impulse_local[2] - lever_local[2] * impulse_local[1],
+            lever_local[2] * impulse_local[0] - lever_local[0] * impulse_local[2],
+            lever_local[0] * impulse_local[1] - lever_local[1] * impulse_local[0],
+        ];
+        let angular_local =
+            std::array::from_fn(|axis| torque_local[axis] / inertia[axis]);
+        if angular_local.iter().any(|value| !value.is_finite()) {
+            return [0.0; 3];
+        }
+        rotate_quaternion_vector(unit_rotation, angular_local)
+    }
+
+    pub(crate) fn named_recoil_actions(&self, config: &SkillConfig) -> Vec<String> {
+        Self::start_action_ids(config)
+            .into_iter()
+            .map(str::to_owned)
+            .filter(|action_type| {
+                self.actions.get(action_type).is_some_and(|action| {
+                    action.get("template").and_then(serde_json::Value::as_str)
+                        == Some("recoil")
+                        && action
+                            .get("client_perform")
+                            .and_then(serde_json::Value::as_u64)
+                            == Some(1)
+                        && action.get("target").and_then(serde_json::Value::as_str)
+                            == Some("_att_id")
+                })
+            })
+            .collect()
+    }
+
+    /// Owner and observer copies of the standalone recoil actions named by
+    /// `info_skill.start_action`.
+    ///
+    /// The original server sends these as Game1038 with `client_perform=1`.
+    /// The receiving client constructs `recoil.Action` and applies
+    /// `barrel_dir_skill * value` at `barrel_pos_skill` to `_att_id`, so the
+    /// private server must not also add a physics impulse to a real player's
+    /// tank. Charge cannons keep their three tiers under an object key and
+    /// apply recoil through the selected raycast row's inline value; the bow
+    /// first collapses its start_action to the one selected tier. An object
+    /// value is therefore intentionally skipped here instead of emitting all
+    /// tiers at once.
+    pub fn player_recoil_records(
+        &self,
+        weapon: &EquippedWeapon,
+        attacker: u64,
+        block: &BlueprintBlock,
+        plan: &BlueprintData,
+        snapshot: crate::client_gameplay::ClientSnapshot,
+        barrel: &BarrelSnapshot,
+        session: u32,
+        button_aggregate: Option<bool>,
+    ) -> Vec<Vec<u8>> {
+        self.player_recoil_records_for_action(
+            weapon,
+            attacker,
+            block,
+            plan,
+            snapshot,
+            barrel,
+            session,
+            button_aggregate,
+            None,
+        )
+    }
+
+    /// Same native Game1038 records, optionally paired with the exact
+    /// raycast action that a held weapon just produced.
+    ///
+    /// Several machine-gun and firegun rows place their positive recoil on
+    /// the runtime `raycast_emit_*` row instead of naming a standalone action
+    /// in `start_action`. The reference client injects the matching
+    /// `recoil_4041` / `recoil_4004042` action in single-player and leaves it
+    /// to the LAN authority otherwise. A paired row is therefore emitted only
+    /// for a real accepted pulse or relayed client ray, once the inline value
+    /// and its standalone `client_perform=1` attacker action both resolve
+    /// from the catalog.
+    /// Charge cannons keep their object-keyed start actions untouched, so a
+    /// tier never fans out into several independent recoil rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn player_recoil_records_for_action(
+        &self,
+        weapon: &EquippedWeapon,
+        attacker: u64,
+        block: &BlueprintBlock,
+        plan: &BlueprintData,
+        snapshot: crate::client_gameplay::ClientSnapshot,
+        barrel: &BarrelSnapshot,
+        session: u32,
+        button_aggregate: Option<bool>,
+        fired_action: Option<&str>,
+    ) -> Vec<Vec<u8>> {
+        if !matches!(
+            &weapon.config.start_action,
+            serde_json::Value::Array(_) | serde_json::Value::String(_)
+        ) {
+            return Vec::new();
+        }
+        let selected = usize::try_from(barrel.selected).unwrap_or(0);
+        let Some(position) = barrel.positions.get(selected).copied() else {
+            return Vec::new();
+        };
+        let Some(raw_direction) = barrel.directions.get(selected).copied() else {
+            return Vec::new();
+        };
+        let length = raw_direction
+            .iter()
+            .map(|axis| f64::from(*axis).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if !length.is_finite()
+            || length <= f64::EPSILON
+            || !position.iter().all(|axis| axis.is_finite())
+        {
+            return Vec::new();
+        }
+        let direction = raw_direction.map(|axis| (f64::from(axis) / length) as f32);
+        let Ok(grid) = <[i16; 3]>::try_from(block.position.as_slice()) else {
+            return Vec::new();
+        };
+        let hash = grid_position_key(grid);
+        let weapon_pos = crate::arena::volley::block_world_position(snapshot, hash);
+        if !weapon_pos.iter().all(|axis| axis.is_finite()) {
+            return Vec::new();
+        }
+        let skin = crate::arena_skills::block_skin_type(plan, weapon.block_guid);
+        let mut output = Vec::new();
+        let mut action_types = self.named_recoil_actions(&weapon.config);
+        if action_types.is_empty()
+            && let Some(action_type) = fired_action.and_then(|name| self.paired_recoil_action(name))
+        {
+            action_types.push(action_type);
+        }
+        for action_type in action_types {
+            let mut extra = Vec::new();
+            if let Some(value) = button_aggregate {
+                extra.push(("button_aggregate".into(), value.into()));
+            }
+            extra.extend([
+                ("weapon_pos".into(), raycast::vector(weapon_pos)),
+                ("block_type".into(), block.block_type.into()),
+                ("barrel_idx".into(), (selected as u32).into()),
+                ("shoot_dir".into(), raycast::vector(direction)),
+                ("weapon_type".into(), weapon.weapon_type_id.into()),
+                ("weapon_hash".into(), hash.into()),
+                ("pos".into(), raycast::vector(weapon_pos)),
+                ("skin_type".into(), skin.into()),
+            ]);
+            let record = ActionRecord {
+                action_type: action_type.as_bytes().to_vec(),
+                attacker,
+                block_guid: weapon.block_guid,
+                emit_guid: 0,
+                target: 0,
+                session,
+                extra_args: raycast::pack(extra),
+                data: raycast::pack(vec![
+                    ("pos".into(), raycast::vector(position)),
+                    ("dir".into(), raycast::vector(direction)),
+                ]),
+            };
+            output.push(
+                crate::arena_messages::combat_action(&record)
+                    .expect("validated recoil action is encodable"),
+            );
+        }
+        output
+    }
+
+    /// The standalone `recoil_*` row paired with one client-executed straight
+    /// ray. The runtime ray must carry a positive inline impulse and the
+    /// candidate row must itself be an attacker-targeted client action.
+    pub(crate) fn paired_recoil_action(&self, fired_action: &str) -> Option<String> {
+        let suffix = fired_action.strip_prefix("raycast_emit_")?;
+        let fired = self.actions.get(fired_action)?;
+        if fired.get("template").and_then(serde_json::Value::as_str) != Some("raycast_emit")
+            || fired
+                .get("client_perform")
+                .and_then(serde_json::Value::as_u64)
+                != Some(1)
+        {
+            return None;
+        }
+        let inline = fired.get("recoil").and_then(serde_json::Value::as_f64)?;
+        if !inline.is_finite() || inline <= 0.0 {
+            return None;
+        }
+        let candidate = format!("recoil_{suffix}");
+        let row = self.actions.get(&candidate)?;
+        let value = row.get("value").and_then(serde_json::Value::as_f64)?;
+        (value.is_finite()
+            && value > 0.0
+            && row.get("template").and_then(serde_json::Value::as_str) == Some("recoil")
+            && row
+                .get("client_perform")
+                .and_then(serde_json::Value::as_u64)
+                == Some(1)
+            && row.get("target").and_then(serde_json::Value::as_str) == Some("_att_id"))
+            .then_some(candidate)
     }
 
     /// Real `info_combat_actions` id for one weapon type: the exact
@@ -1863,6 +2376,9 @@ impl CombatCatalog {
     /// `damage_<type>`, which resolves in neither the damage table nor the
     /// client's `drop_impulse` lookup for numbered rows.
     pub fn damage_action_id(&self, weapon_type: u32) -> Option<&str> {
+        let weapon_type = self.skills.get(&weapon_type)
+            .and_then(hand_gun::shared_ray)
+            .unwrap_or(weapon_type);
         let exact = format!("damage_{weapon_type}");
         if self.actions.contains_key(&exact) {
             return self
@@ -1871,11 +2387,43 @@ impl CombatCatalog {
                 .map(|(key, _)| key.as_str());
         }
         let prefix = format!("damage_{weapon_type}_");
-        self.actions
+        if let Some(name) = self
+            .actions
             .keys()
             .filter(|key| key.starts_with(&prefix))
             .min()
             .map(String::as_str)
+        {
+            return Some(name);
+        }
+        // A skill may reuse another weapon's native raycast emitter pair
+        // without carrying a numeric damage row of its own. The four-barrel
+        // large auto gun `1066` starts `raycast_emit_1061` and
+        // `fake_raycast_emit_1061`; the server-performed sibling names
+        // `damage_1061`. Follow only straight raycast start actions so the
+        // numeric lookup above stays authoritative for every other weapon.
+        let skill = self.skills.get(&weapon_type)?;
+        for start in Self::start_action_ids(skill) {
+            let Some(row) = self.actions.get(start) else {
+                continue;
+            };
+            if !matches!(
+                row.get("template").and_then(serde_json::Value::as_str),
+                Some("raycast_emit" | "fake_raycast_emit")
+            ) {
+                continue;
+            }
+            let mut strings = Vec::new();
+            if let Some(action) = row.get("action") {
+                Self::collect_action_strings(action, &mut strings);
+            }
+            if let Some(name) = strings.iter().find(|name| name.starts_with("damage_"))
+                && let Some((key, _)) = self.actions.get_key_value(name.as_str())
+            {
+                return Some(key.as_str());
+            }
+        }
+        None
     }
 
     /// Whether one reported `damage_*` row is reachable from the equipped
@@ -1894,7 +2442,7 @@ impl CombatCatalog {
         if let Some(emitter) = self.emitter_action_id_for(skill) {
             stack.push(emitter.to_owned());
         }
-        if let Some(weapon_type) = skill.type_id {
+        if let Some(weapon_type) = hand_gun::shared_ray(skill).or(skill.type_id) {
             for prefix in ["raycast_emit_", "fake_raycast_emit_", "emit_"] {
                 let name = format!("{prefix}{weapon_type}");
                 if self.actions.contains_key(&name) {
@@ -1960,6 +2508,12 @@ impl CombatCatalog {
     /// range is the smaller of the native ray `distance` and the equipped
     /// skill's `max_distance`, because several rows (4020 35/35, 4040
     /// 1000/500, 4140 1000/250) use the skill column as the real weapon reach.
+    ///
+    /// Both fields are blueprint cells. `raycast_bullet_simulate` multiplies
+    /// the action distance by `BLOCK_SIZE`, while the automatic target search,
+    /// bullet lifetime and target lock multiply `max_distance` by the
+    /// separately defined `TANK_LEN_SCALE`. Both constants are 10.0 in the
+    /// original client. Return scene units so every caller applies one scale.
     pub(crate) fn direct_ray_damage_range(
         &self,
         block_type: u32,
@@ -1977,12 +2531,14 @@ impl CombatCatalog {
         if !ray_distance.is_finite() {
             return None;
         }
+        let ray_distance = ray_distance * crate::arena::volley::BLOCK_SIZE;
         let skill_range = self
             .skills
             .get(&weapon_type)
             .or_else(|| self.skills.get(&block_type))
             .and_then(|skill| skill.max_distance)
-            .filter(|value| value.is_finite() && *value > 0.0);
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .map(|value| value * crate::arena::volley::BLOCK_SIZE);
         let range = skill_range.map_or(ray_distance, |value| value.min(ray_distance));
         (range.is_finite() && range > 0.0).then_some(range)
     }
@@ -2153,6 +2709,20 @@ impl CombatCatalog {
 
 }
 
+fn rotate_quaternion_vector(
+    [x, y, z, w]: [f32; 4],
+    [vx, vy, vz]: [f32; 3],
+) -> [f32; 3] {
+    let tx = 2.0 * (y * vz - z * vy);
+    let ty = 2.0 * (z * vx - x * vz);
+    let tz = 2.0 * (x * vy - y * vx);
+    [
+        vx + w * tx + y * tz - z * ty,
+        vy + w * ty + z * tx - x * tz,
+        vz + w * tz + x * ty - y * tx,
+    ]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CombatError;
 
@@ -2200,6 +2770,14 @@ pub struct ActionRecord {
 pub const DAMAGE_4020: u16 = 40;
 
 pub(crate) fn reported_shot_damage(block_type: u32, configured: Option<u16>) -> Option<u16> {
+    // 12030 巨人 is an entertainment cannon. Its recovered emitter ends in an
+    // empty `overlap_12030_0` and no `damage_12030` row. Official decoded
+    // sessions also contain repeated 1042/510 lifecycles without Game301 or
+    // kill credit. The generic projectile compatibility fallback must not turn
+    // that harmless module into 40-point damage.
+    if block_type == 12_030 {
+        return None;
+    }
     configured
         .or_else(|| {
             (block_type == 4071)
@@ -2259,14 +2837,24 @@ pub fn apply_hit(
     block_hash: u32,
     damage: u16,
 ) -> Option<BlockHit> {
+    let kind = blocks.get(&block_hash)?.block_type;
+    if is_shield_block(kind) || is_ult_shield_block(kind) {
+        return None;
+    }
+    apply_routed_hull_hit(blocks, block_hash, damage)
+}
+
+/// Only the room's validated hull route may address a physical generator.
+pub(super) fn apply_routed_hull_hit(
+    blocks: &mut BTreeMap<u32, BlockHealth>,
+    block_hash: u32,
+    damage: u16,
+) -> Option<BlockHit> {
     if block_hash & !BLOCK_POSITION_MASK != 0 {
         return None;
     }
     let block = blocks.get_mut(&block_hash)?;
-    if block.hp == 0
-        || is_shield_block(block.block_type)
-        || is_ult_shield_block(block.block_type)
-    {
+    if block.hp == 0 {
         return None;
     }
     let before_hp = block.hp;
@@ -2294,55 +2882,17 @@ pub fn target_block_hash(extra_args: &[u8]) -> Result<Option<u32>, CombatError> 
         .filter(|raw| raw & !BLOCK_POSITION_MASK == 0))
 }
 
-fn consider_ray_block(
-    best: &mut Option<(f32, u64, u32)>,
-    guid: u64,
-    snapshot: crate::client_gameplay::ClientSnapshot,
-    health: &BTreeMap<u32, BlockHealth>,
-    origin: [f32; 3],
-    direction: [f32; 3],
-    reach: f32,
-    radius_sq: f32,
-) {
-    for (block_hash, block) in health {
-        if block.hp == 0 {
-            continue;
-        }
-        let center = crate::arena::volley::block_world_position(snapshot, *block_hash);
-        let offset: [f32; 3] = std::array::from_fn(|axis| center[axis] - origin[axis]);
-        let projection = (0..3)
-            .map(|axis| offset[axis] * direction[axis])
-            .sum::<f32>();
-        if !projection.is_finite() || projection < 0.0 || projection > reach {
-            continue;
-        }
-        let closest = direction.map(|value| value * projection);
-        let distance_sq = (0..3)
-            .map(|axis| (offset[axis] - closest[axis]).powi(2))
-            .sum::<f32>();
-        if !distance_sq.is_finite() || distance_sq > radius_sq {
-            continue;
-        }
-        if best.is_none_or(|(distance, _, _)| projection < distance) {
-            *best = Some((projection, guid, *block_hash));
-        }
-    }
-}
-
-/// First live tank block whose centre lies inside one half-cell of a straight
-/// ray. Unlike the enemy-only hitscan helper, every other tank blocks here:
-/// a teammate's hull still stops a client ray. The shooter's own blocks are
-/// excluded because the native ray originates at their muzzle.
+/// Check the actual module faces for all live tanks. A teammate can
+/// obstruct a client-reported ray, even though it cannot take damage.
 fn first_tank_block_on_ray(
     room: &crate::arena::ArenaRoom,
     attacker: u64,
     origin: [f32; 3],
     direction: [f32; 3],
     reach: f32,
-) -> Option<(u64, u32)> {
-    let radius_sq = (crate::arena::volley::BLOCK_SIZE * 0.5).powi(2);
+) -> Option<(f32, hitscan::HitTarget)> {
     let mut best = None;
-    for member in room.members.values() {
+    for (ticket, member) in &room.members {
         let guid = member.player.id.get() as u64;
         if guid == attacker || !member.entered || member.dismantled {
             continue;
@@ -2356,15 +2906,16 @@ fn first_tank_block_on_ray(
         {
             continue;
         }
-        consider_ray_block(
+        hitscan::consider_tank(
             &mut best,
             guid,
             member.snapshot,
             &member.health,
+            &member.plan,
+            room.rotary.get(ticket),
             origin,
             direction,
             reach,
-            radius_sq,
         );
     }
     for guid in room.bots.guids() {
@@ -2387,18 +2938,19 @@ fn first_tank_block_on_ray(
         {
             continue;
         }
-        consider_ray_block(
+        hitscan::consider_tank(
             &mut best,
             guid,
             actor.snapshot(),
             health,
+            actor.blueprint(),
+            None,
             origin,
             direction,
             reach,
-            radius_sq,
         );
     }
-    best.map(|(_, guid, block_hash)| (guid, block_hash))
+    best
 }
 
 /// Validate the target of a proven straight-ray `damage_*` report.
@@ -2458,7 +3010,7 @@ pub(crate) fn direct_ray_hit_allowed(
         direction,
         distance + crate::arena::volley::BLOCK_SIZE,
     )
-    .is_some_and(|first| first == (target, block_hash))
+    .is_some_and(|(_, first)| first.target == target && first.block_hash == block_hash)
 }
 
 /// Geometry gate for one Game1033 `damage_*` report.
@@ -2943,8 +3495,11 @@ impl JetFuel {
 
 #[derive(Clone)]
 pub struct SkillState {
+    bow_started: Option<Instant>,
     fuel: Option<JetFuel>,
+    last_fuel_notice: f32,
     pub(crate) gatling: Option<crate::identity::identity_gatling::HeldGatling>,
+    pub(crate) held_pulses: hand_gun::HeldRayPulses,
     ammunition: Option<AmmunitionState>,
     missile_permit: Option<missile_action::MissilePermit>,
     config: SkillConfig,
@@ -2953,9 +3508,7 @@ pub struct SkillState {
     /// issued id is tracked instead of a single slot.
     active_force_ids: std::collections::BTreeSet<u32>,
     last_update: Instant,
-    last_ammo: Instant,
     ready_at: Instant,
-    emp_phase: Option<emp::Phase>,
     timed_skill_finish_at: Option<Instant>,
     /// `weapon_shield` toggles on each successful 3041. Observers receive the
     /// authoritative Game303 state; the owner's client has already toggled
@@ -2964,12 +3517,7 @@ pub struct SkillState {
     /// `skill_shield_ult` energy ledger (`MAX_ULT_SKILL_ENERGY` units).
     /// Ordinary 7020-family shields keep `shield_enabled` only.
     shield: Option<crate::combat_shield::UltimateShieldLedger>,
-}
-
-#[derive(Clone)]
-struct AmmunitionState {
-    amount: f32,
-    config: AmmunitionConfig,
+    last_shield_percent: Option<u8>,
 }
 
 #[derive(Default)]
@@ -3072,8 +3620,7 @@ pub(crate) fn block_message(id: u16, block: u64) -> Vec<u8> {
     output
 }
 
-/// One native button is the cadence group; an unbound block keeps the
-/// weapon/component fallback so it never shares with another HUD button.
+/// Passive and active melee on one button share a contact window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CadenceGroup {
     Button(u8),
@@ -3366,7 +3913,23 @@ pub fn handle_request(
             member.barrels.insert(block_guid, snapshot);
         }
         CombatRequest::WeaponState { block_guid, state } => {
-            if member.plan.plan.iter().any(|block| block.id == block_guid) {
+            if let Some(block) = member.plan.plan.iter().find(|block| block.id == block_guid) {
+                if block.block_type == venture_bow::BLOCK
+                    && let Some(weapon) = catalog.weapon(
+                        crate::blueprints::garage_mode(member.plan.id),
+                        block,
+                        EquipmentControl::Player,
+                    )
+                {
+                    let now = Instant::now();
+                    let skill = member.skills.entry(block_guid)
+                        .or_insert_with(|| SkillState::new(&weapon.config, now));
+                    if state == 1 {
+                        skill.bow_started.get_or_insert(now);
+                    } else {
+                        skill.bow_started = None;
+                    }
+                }
                 result
                     .observers
                     .push(crate::arena_messages::weapon_using_state(block_guid, state));
@@ -3413,10 +3976,12 @@ pub fn handle_request(
             if is_local == 1 && force.owner == ticket {
                 room.forces.get_mut(&force_id).unwrap().ended_at = Some(frame_end);
                 let mut remaining = None;
+                let mut ended_jet = false;
                 if let Some(state) = member.skills.get_mut(&block_guid) {
                     // Each issued id settles on its own; sibling windows of the
                     // same block (other jump legs) keep running.
-                    state.active_force_ids.remove(&force_id);
+                    let jet = state.is_active_jet();
+                    ended_jet = state.active_force_ids.remove(&force_id) && jet;
                     if state.active_force_ids.is_empty() {
                         remaining = member
                             .plan
@@ -3438,7 +4003,11 @@ pub fn handle_request(
                     state.stop(&weapon.config, Instant::now());
                     let body = crate::arena_messages::weapon_using_state(block_guid, 0);
                     result.owner.push(body.clone());
-                    result.observers.push(body);
+                    if ended_jet {
+                        result.observers.push(block_message(367, block_guid));
+                    } else if weapon.config.component() != Some("skill_jet") {
+                        result.observers.push(body);
+                    }
                 }
             }
         }
@@ -3467,13 +4036,20 @@ pub fn handle_request(
                 .iter()
                 .find(|block| block.id == block_guid)
                 .ok_or(CombatError)?;
-            let weapon = catalog
+            let mut weapon = catalog
                 .weapon(
                     crate::blueprints::garage_mode(member.plan.id),
                     block,
                     EquipmentControl::Player,
                 )
                 .ok_or(CombatError)?;
+            if block.block_type == venture_bow::BLOCK && matches!(request, CombatRequest::Skill { .. }) {
+                let started = member.skills.get(&block_guid).and_then(|skill| skill.bow_started);
+                if started.and_then(|at| venture_bow::select_stage(&mut weapon, at.elapsed())).is_none() {
+                    result.owner.push(block_message(1046, block_guid));
+                    return Ok(result);
+                }
+            }
             if matches!(request, CombatRequest::Cancel { .. }) && emp::manages(&weapon.config) {
                 // EMP's recovered row cannot be manually cancelled. A cancel
                 // packet must not restart its automatically timed cooldown.
@@ -3677,14 +4253,22 @@ pub fn handle_request(
                 None
             };
             let guided_missile = is_skill && missile_action::is_player_guided(block.block_type);
-            let authoritative = is_skill && player_authoritative_projectile(block.block_type);
+            // Garage 16 resolves physical 5004041 to player gun 5004042.
+            let authoritative = is_skill && player_authoritative_projectile(block.block_type)
+                && !weapon.config.held_ray(weapon.weapon_type_id);
+            let mount = <[i16; 3]>::try_from(block.position.as_slice()).ok().map(|grid| {
+                let hash = grid_position_key(grid);
+                let position = room.rotary.get(&ticket)
+                    .and_then(|state| state.block_world_position(member.snapshot, hash))
+                    .unwrap_or_else(|| crate::arena::volley::block_world_position(member.snapshot, hash));
+                (hash, position)
+            });
             let emitter = player_emitter_for_member(
                 player_guid,
                 catalog,
                 &weapon,
                 barrel.as_ref(),
-                block,
-                member.snapshot,
+                mount.map(|(_, position)| position),
                 authoritative || tether_launch,
             );
             if (authoritative || tether_launch) && emitter.is_none() {
@@ -3703,9 +4287,15 @@ pub fn handle_request(
                 &weapon,
                 &request,
                 member.snapshot.frame_cnt,
+                mount,
+                barrel.as_ref(),
+                emitter.as_ref(),
             );
-            let cadence_blocks =
-                is_skill.then(|| cadence_group_blocks(&member.plan, block, &weapon, catalog));
+            // A grouped trigger submits one 3041 per physical weapon. In the
+            // editor trace six 4100 blocks on one button launch in one frame.
+            // Only melee needs to share its active and passive contact window.
+            let cadence_blocks = (is_skill && weapon.config.is_melee_attack())
+                .then(|| cadence_group_blocks(&member.plan, block, &weapon, catalog));
             let cadence_ready_at = cadence_blocks.as_ref().and_then(|blocks| {
                 blocks
                     .iter()
@@ -3737,17 +4327,14 @@ pub fn handle_request(
             // Ordinary shields report the recovered per-block pool fraction on
             // every Game303, including the 3041 toggle. The pool is seeded from
             // the live block table on first use.
-            let ordinary_shield_status = if is_skill && shield_hash.is_some() {
+            if shield_hash.is_some() {
                 let blocks: Vec<(u32, u32)> = member
                     .health
                     .iter()
                     .map(|(hash, block)| (*hash, block.block_type))
                     .collect();
                 member.shields.sync_blocks(blocks);
-                shield_hash.and_then(|hash| member.shields.get(hash).map(|pool| pool.status()))
-            } else {
-                None
-            };
+            }
             let state = member
                 .skills
                 .entry(block_guid)
@@ -3758,6 +4345,26 @@ pub fn handle_request(
             let mut accepted_cooldown = None;
             let mut shield_sync = None;
             if matches!(request, CombatRequest::Cancel { .. }) {
+                let active_jet = state.is_active_jet();
+                state.bow_started = None;
+                // The installed HUD sends 1036 before 3041 on a new press.
+                if state.idle_timed_release(now) {
+                    return Ok(result);
+                }
+                // Only cancel a live burst. An idle cancel must neither start
+                // a release cooldown nor extend one already in progress.
+                if weapon.config.held_ray(weapon.weapon_type_id)
+                    && state.gatling.is_none() && !state.is_consuming_fuel()
+                {
+                    return Ok(result);
+                }
+                // A railgun charge that timed out, completed or lost its aim
+                // has already released its cooldown from the room tick. A
+                // later release input must not stop an idle state, publish a
+                // second Game1044 or move the ready time forward again.
+                if railgun && !room.charge_rays.contains(ticket, block_guid) {
+                    return Ok(result);
+                }
                 if is_bomb_plane && !room.bomb_planes.stop(ticket, block_guid) {
                     return Ok(result);
                 }
@@ -3775,7 +4382,11 @@ pub fn handle_request(
                     result.apply_tether_frames(ticket, frames);
                 }
                 if let Some(block_hash) = shield_hash {
-                    let sync = state.deactivate_shield();
+                    let mut sync = state.deactivate_shield();
+                    if let Some(pool) = member.shields.get_mut(block_hash) {
+                        pool.enabled = false;
+                        sync = pool.sync();
+                    }
                     if state.is_ultimate_shield() {
                         ult_pending = Some((
                             state.shield.as_ref().map(|ledger| ledger.energy()).unwrap_or(0.0),
@@ -3805,10 +4416,9 @@ pub fn handle_request(
                 }
                 result.owner.push(block_message(345, block_guid));
                 if weapon.config.component() == Some("skill_jet") {
-                    let body = crate::arena_messages::weapon_using_state(block_guid, 0);
-                    result.owner.push(body.clone());
-                    result.observers.push(body);
-                } else {
+                    result.owner.push(crate::arena_messages::weapon_using_state(block_guid, 0));
+                }
+                if active_jet || weapon.config.component() != Some("skill_jet") {
                     result.observers.push(block_message(367, block_guid));
                 }
                 if let Some(cd) = weapon.config.release_cooldown() {
@@ -3951,7 +4561,10 @@ pub fn handle_request(
                         *direction,
                         visual,
                     ) {
-                        Ok(frames) => observer_visual = frames,
+                        Ok(frames) => {
+                            state.bow_started = None;
+                            observer_visual = frames;
+                        }
                         Err(field) => {
                             *state = previous.clone().expect("authoritative state saved");
                             eprintln!(
@@ -3978,7 +4591,7 @@ pub fn handle_request(
                     crate::arena::volley::mortar::fire(&mut room.munitions, prepared)
                 });
                 accepted_cooldown = Some(state.ready_at);
-                if is_skill && weapon.config.weapon_component.as_deref() == Some("weapon_gatlin") {
+                if is_skill && weapon.config.held_ray(weapon.weapon_type_id) {
                     let aggregate = match &request {
                         CombatRequest::Skill { extra_kwargs, .. } => extra_kwargs
                             .get("button_aggregate")
@@ -4005,12 +4618,23 @@ pub fn handle_request(
                     result
                         .owner
                         .push(crate::bot_ai::encode_launch_jet_1104(block_guid, force_id));
-                    let body = crate::arena_messages::weapon_using_state(block_guid, 3);
-                    result.owner.push(body.clone());
-                    result.observers.push(body);
+                    // The driver owns the native force. Remote human jets
+                    // use the same start/stop pair as a detached active jet.
+                    result.owner.push(crate::arena_messages::weapon_using_state(block_guid, 3));
+                    result.observers.push(block_message(366, block_guid));
                 } else {
                     result.owner.push(block_message(1047, block_guid));
-                    result.observers.push(block_message(366, block_guid));
+                    // A held skill announces its start before the first pulse.
+                    // A discrete shot sends its action, 367, 366, then the body.
+                    let instant = is_skill && (weapon.config.is_bomb_projector()
+                        || is_player_sniper_hitscan(block.block_type)
+                        || weapon.weapon_type_id == 3_204_010
+                        || prepared_mine.is_some()
+                        || prepared_emp_trap.is_some()
+                        || prepared_flash.is_some());
+                    if !instant {
+                        result.observers.push(block_message(366, block_guid));
+                    }
                     if let Some(timing) = plane_timing {
                         // The native aircraft starts its own socket sync after
                         // activation. Never keep the previous sortie's aim.
@@ -4062,27 +4686,24 @@ pub fn handle_request(
                         result.owner.extend(frames.iter().cloned());
                         result.observers.extend(frames);
                     }
-                    if let Some((projectile, frames)) = prepared_mine {
+                    let ammo_launch = if let Some((projectile, launch)) = prepared_mine {
                         room.minelayers.flight.push(projectile);
-                        result.owner.extend(frames.iter().cloned());
-                        result.observers.extend(frames);
-                    }
-                    if let Some((projectile, frames)) = prepared_emp_trap {
+                        Some(launch)
+                    } else if let Some((projectile, launch)) = prepared_emp_trap {
                         room.emp_projectiles.push(projectile);
-                        result.owner.extend(frames.iter().cloned());
-                        result.observers.extend(frames);
-                    }
+                        Some(launch)
+                    } else if let Some((projectile, launch)) = prepared_flash {
+                        room.flash_projectiles.push(projectile);
+                        Some(launch)
+                    } else {
+                        None
+                    };
                     if let Some(launches) = prepared_venture_emp {
                         for (projectile, frames) in launches {
                             room.emp_projectiles.push(projectile);
                             result.owner.extend(frames.iter().cloned());
                             result.observers.extend(frames);
                         }
-                    }
-                    if let Some((projectile, frames)) = prepared_flash {
-                        room.flash_projectiles.push(projectile);
-                        result.owner.extend(frames.iter().cloned());
-                        result.observers.extend(frames);
                     }
                     result.owner.extend(catalog.hand_gun_start_records(
                         player_guid,
@@ -4092,9 +4713,10 @@ pub fn handle_request(
                     if let Some(frame) = guided_frame {
                         result.owner.push(frame);
                     }
-                    if let Some(frame) = mortar_frame {
-                        result.owner.push(frame.clone());
-                        result.observers.push(frame);
+                    state.schedule_cast_finish(now, mortar_frame.is_some(), weapon.weapon_type_id);
+                    if let Some(frames) = mortar_frame {
+                        result.owner.extend(frames.iter().cloned());
+                        result.observers.extend(frames);
                     }
                     if let Some((create, initial_physics, muzzle)) = tracker_frames {
                         result.owner.push(create.clone());
@@ -4104,6 +4726,7 @@ pub fn handle_request(
                         result.owner.push(muzzle.clone());
                         result.observers.push(muzzle);
                     }
+                    let mut sniper_session = None;
                     if is_skill
                         && let Some(action) = raycast::sniper_action(
                             catalog,
@@ -4116,6 +4739,7 @@ pub fn handle_request(
                             player_guid,
                         )
                     {
+                        sniper_session = Some(action.session);
                         result.owner.push(action.frame.clone());
                         result.observers.push(action.frame);
                         let damage = recovered_sniper_damage(
@@ -4142,16 +4766,68 @@ pub fn handle_request(
                             ));
                         }
                     }
+                    let button_aggregate = match &request {
+                        CombatRequest::Skill { extra_kwargs, .. } => extra_kwargs
+                            .get("button_aggregate")
+                            .and_then(serde_json::Value::as_bool),
+                        _ => None,
+                    };
+                    let shot = visual.and_then(|v| v.shot)
+                        .or_else(|| ammo_launch.as_ref().map(|launch| launch.shot));
+                    if let Some(muzzle) = shot.and_then(|s| {
+                        s.muzzle_action(catalog, &weapon.config, player_guid, block_guid)
+                    }) {
+                        result.owner.push(muzzle.clone());
+                        result.observers.push(muzzle);
+                    }
+                    let recoil = if let Some(shot) = shot {
+                        shot.owner_recoil(catalog, &weapon.config, player_guid, block_guid)
+                    } else if let Some(barrel) = barrel.as_ref() {
+                        catalog.player_recoil_records(
+                            &weapon,
+                            player_guid,
+                            block,
+                            &member.plan,
+                            member.snapshot,
+                            barrel,
+                            sniper_session.unwrap_or_else(raycast::session),
+                            button_aggregate,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    if instant {
+                        // The owner already reports the resulting movement.
+                        // Observers must not apply the physical impulse again.
+                        result.owner.extend(recoil);
+                        result.observers.push(block_message(367, block_guid));
+                        result.observers.push(block_message(366, block_guid));
+                    } else {
+                        result.owner.extend(recoil.iter().cloned());
+                        result.observers.extend(recoil);
+                    }
+                    if let Some(launch) = ammo_launch {
+                        result.owner.extend(launch.frames.iter().cloned());
+                        result.observers.extend(launch.frames);
+                    }
                     if let Some((_, _, body)) = emitter.filter(|_| {
                         !guided_missile && !tether_launch && !is_venture_emp && !skill_emitter::manages(weapon.weapon_type_id)
                     }) {
-                        result.owner.push(body.clone());
                         if let Some((create, initial_physics)) = observer_visual {
+                            // The official occupy-play capture contains 17
+                            // owner-fired 4100 shots. The firing device sent
+                            // 3040/3041 and received the server-owned 1042 +
+                            // 110/108 lifecycle and 510 deletion for its own
+                            // owner ID. It received no s2c 1020. Sending both
+                            // a local Game1020 body and this emitter displayed
+                            // a second body with a trailing line, so every
+                            // peer receives only the replicated emitter here.
                             result.owner.push(create.clone());
                             result.owner.push(initial_physics.clone());
                             result.observers.push(create);
                             result.observers.push(initial_physics);
                         } else {
+                            result.owner.push(body.clone());
                             result.observers.push(body);
                         }
                     }
@@ -4164,6 +4840,17 @@ pub fn handle_request(
                     }
                     if let Some(body) = state.ammunition_message(block_guid) {
                         result.owner.push(body);
+                    }
+                    if matches!(weapon.weapon_type_id, 3111010 | 3111012 | 3111020 | 3404010 | 3511020) || matches!(
+                        weapon.config.component(),
+                        Some("skill_bomb_projector" | "skill_minelayer" | "skill_bomb_drone" | "skill_guide_missile")
+                    ) {
+                        // These native ammunition skills share a client-owned
+                        // held-fire timer, while each successful cast must end.
+                        result.owner.push(block_message(352, block_guid));
+                        if !instant {
+                            result.observers.push(block_message(367, block_guid));
+                        }
                     }
                 }
                 if let Some(block_hash) = melee_hash {
@@ -4188,13 +4875,11 @@ pub fn handle_request(
                         sync
                     } else if state.is_ultimate_shield() {
                         state.shield_sync()
-                    } else {
-                        let mut sync = state.activate_shield().unwrap_or_else(|_| state.shield_sync());
-                        if let Some(status) = ordinary_shield_status {
-                            sync.status = Some(status);
-                            sync.enabled = sync.enabled && status > 0.0;
-                        }
+                    } else if let Some(sync) = member.shields.toggle(block_hash) {
+                        state.shield_enabled = member.shields.get(block_hash).unwrap().enabled;
                         sync
+                    } else {
+                        state.activate_shield().unwrap_or_else(|_| state.shield_sync())
                     };
                     let body = crate::arena_messages::combat_sync_shield(
                         player_guid,
@@ -4274,27 +4959,14 @@ pub fn handle_request(
     }
     if let Some((shooter, center, damage, action_type, weapon_type)) = player_melee
         && let Some((target, target_guid, block_hash)) = melee_target(room, shooter, center)
-        && let Some(outcome) = match target {
-            MeleeTarget::Member(ticket) => room.resolve_member_hit(
-                ticket,
-                block_hash,
-                damage,
-                &action_type,
-                shooter,
-                center,
-                break_core,
-                catalog,
-            ),
-            MeleeTarget::Bot(guid) => room.resolve_bot_hit_from(
-                shooter,
-                guid,
-                block_hash,
-                damage,
-                &action_type,
-                break_core,
-                catalog,
-            ),
-        }
+        && let Some(outcome) = room.resolve_physical_hit(
+            match target {
+                MeleeTarget::Member(ticket) => Some(ticket),
+                MeleeTarget::Bot(_) => None,
+            },
+            hitscan::HitTarget { target: target_guid, block_hash },
+            damage, &action_type, shooter, center, break_core, catalog,
+        )
     {
         room.reveal_after_damage(target_guid);
         result.hits.push(CombatHit {
@@ -4404,6 +5076,29 @@ fn seed_ultimate_shields(
     }
 }
 
+/// Shared by client-reported auto-gun contacts, direct robot fire and
+/// deployed projections. The original `info_skill_const.nxs` sets both
+/// `AUTO_GUN_SHOOT_INTERVAL` and `BIG_AUTO_GUN_SHOOT_INTERVAL` to this value.
+pub(crate) const AUTO_GUN_SHOOT_INTERVAL: f32 = 0.5;
+
+/// The recovered hand-gun shot rate is ten rounds per second. Rows carry
+/// `interval: -1`, while a positive `cd` is only their release cooldown.
+pub(crate) const HAND_GUN_SHOT_INTERVAL: f32 = 0.1;
+
+pub(crate) fn is_auto_gun_skill(config: &SkillConfig) -> bool {
+    matches!(
+        config.skill_type.as_deref(),
+        Some("skill_auto_gun" | "skill_big_auto_gun" | "skill_big_auto_gun_4_barrel")
+    ) || matches!(
+        config.weapon_component.as_deref(),
+        Some("weapon_auto_shoot" | "weapon_big_auto_gun")
+    )
+}
+
+pub(crate) fn is_hand_gun_skill(config: &SkillConfig) -> bool {
+    config.weapon_component.as_deref() == Some("weapon_hand_gun")
+}
+
 impl SkillState {
     pub fn new(config: &SkillConfig, now: Instant) -> Self {
         let shield = crate::combat_shield::ultimate_shield_type(
@@ -4423,43 +5118,37 @@ impl SkillState {
                 amount: rates.amount,
                 consuming: false,
             }),
+            last_fuel_notice: config.fuel_amount.unwrap_or_default(),
             gatling: None,
-            ammunition: config.ammunition().map(|config| AmmunitionState {
-                amount: f32::from(config.amount),
-                config,
-            }),
+            held_pulses: hand_gun::HeldRayPulses::default(),
+            ammunition: AmmunitionState::new(config, now),
             missile_permit: None,
+            bow_started: None,
             config: config.clone(),
             active_force_ids: std::collections::BTreeSet::new(),
             last_update: now,
-            last_ammo: now,
             ready_at: now,
-            emp_phase: None,
             timed_skill_finish_at: None,
             shield_enabled: ordinary_shield_on,
             shield,
+            last_shield_percent: None,
         }
     }
     pub fn start(&mut self, config: &SkillConfig, now: Instant) -> bool {
         self.update(config, now);
-        if now < self.ready_at {
+        if now < self.ready_at || self.has_active_ray() {
             return false;
         }
-        let emp_cycle = if emp::manages(config) {
-            let Some(phase) = emp::Phase::from_cast(config, now) else {
-                return false;
-            };
-            let Some(ready_at) = phase.ready_at() else {
-                return false;
-            };
-            Some((phase, ready_at))
+        let release_phase = if config.delay_cd != 0 {
+            cast_phase::Phase::from_cast(config, now)
         } else {
             None
         };
+        let release_ready_at = release_phase.and_then(cast_phase::Phase::ready_at);
         if self
             .ammunition
             .as_ref()
-            .is_some_and(|ammunition| ammunition.amount < 1.0)
+            .is_some_and(|ammunition| ammunition.rounds() == 0)
         {
             return false;
         }
@@ -4470,15 +5159,22 @@ impl SkillState {
             fuel.consuming = true;
         }
         if let Some(ammunition) = &mut self.ammunition {
-            ammunition.amount = (ammunition.amount - 1.0).max(0.0);
+            ammunition.consume(now);
         }
-        if let Some((phase, ready_at)) = emp_cycle {
-            self.emp_phase = Some(phase);
-            self.ready_at = ready_at;
+        if let Some(phase) = release_phase
+            && (emp::manages(config) || config.component() == Some("skill_camouflage"))
+        {
+            self.start_timed_skill_phase(phase.ends_at);
+        }
+        if let Some(ready_at) = release_ready_at {
+            // Skills with a dedicated finish handler start their own Game1044
+            // there. Reserving the same edge here prevents a second cast while
+            // the first bounded active phase is still running.
+            self.ready_at = self.ready_at.max(ready_at);
         } else if config.delay_cd == 0
             && let Some(cd) = config.cd
         {
-            self.ready_at = now + std::time::Duration::from_secs_f32(cd);
+            self.ready_at = now + cast_phase::skill_duration(cd);
         }
         // `info_skill.interval` is the native fire cadence of every row that
         // carries one: melee (1.0 s), bomb projector / energy cannon (0.8 s),
@@ -4486,7 +5182,7 @@ impl SkillState {
         // no `cd`, so without this gate a held trigger re-triggered 3041 every
         // frame and the second shot depended on the client's own timer.
         if let Some(interval) = config.fire_cadence() {
-            let next = now + std::time::Duration::from_secs_f32(interval);
+            let next = now + cast_phase::skill_duration(interval);
             self.ready_at = self.ready_at.max(next);
         }
         true
@@ -4502,20 +5198,20 @@ impl SkillState {
         if self
             .ammunition
             .as_ref()
-            .is_some_and(|ammunition| ammunition.amount < 1.0)
+            .is_some_and(|ammunition| ammunition.rounds() == 0)
         {
             return false;
         }
         if let Some(ammunition) = &mut self.ammunition {
-            ammunition.amount = (ammunition.amount - 1.0).max(0.0);
+            ammunition.consume(now);
         }
         if config.delay_cd == 0
             && let Some(cd) = config.cd
         {
-            self.ready_at = now + std::time::Duration::from_secs_f32(cd.max(0.0));
+            self.ready_at = now + cast_phase::skill_duration(cd.max(0.0));
         }
         if let Some(interval) = config.fire_cadence() {
-            let next = now + std::time::Duration::from_secs_f32(interval);
+            let next = now + cast_phase::skill_duration(interval);
             self.ready_at = self.ready_at.max(next);
         }
         true
@@ -4537,6 +5233,12 @@ impl SkillState {
         self.shield.is_some()
     }
 
+    pub(crate) fn changed_shield_energy(&mut self) -> Option<f32> {
+        let amount = self.shield.as_ref()?.energy();
+        let percent = amount.floor() as u8;
+        (self.last_shield_percent.replace(percent) != Some(percent)).then_some(amount)
+    }
+
     /// Whether this block's ultimate energy has reached the recovered
     /// `max(energy_consume_switch, ready_to_use_per * MAX_ULT_SKILL_ENERGY)`
     /// gate. Blocks without an energy ledger are never "ready" here; the
@@ -4552,33 +5254,6 @@ impl SkillState {
     /// tick compares this flag frame to frame.
     pub fn in_cooldown(&self, now: Instant) -> bool {
         now < self.ready_at
-    }
-
-    pub(crate) fn start_timed_skill_phase(&mut self, finish_at: Instant) {
-        self.timed_skill_finish_at = Some(finish_at);
-    }
-
-    pub(crate) fn take_timed_skill_finish(&mut self, now: Instant) -> bool {
-        if self.timed_skill_finish_at.is_some_and(|finish_at| now >= finish_at) {
-            self.timed_skill_finish_at = None;
-            return true;
-        }
-        false
-    }
-
-    /// The archived EMP cast starts its HUD cooldown after the phase ends.
-    /// Recovery itself uses the room's existing Game379 edge.
-    pub(crate) fn take_emp_cooldown_start(&mut self, now: Instant, block: u64) -> Option<Vec<u8>> {
-        let phase = self.emp_phase.filter(|phase| now >= phase.ends_at)?;
-        self.emp_phase = None;
-        if now >= self.ready_at {
-            return None;
-        }
-        self.ready_at = self.ready_at.max(now.checked_add(phase.cooldown)?);
-        Some(crate::arena_messages::skill_cd_start(
-            block,
-            phase.cooldown.as_secs_f32(),
-        ))
     }
 
     /// Current Game303 state. Ordinary shields have no recovered status while
@@ -4658,13 +5333,14 @@ impl SkillState {
 
     pub fn stop(&mut self, config: &SkillConfig, now: Instant) {
         self.update(config, now);
+        self.timed_skill_finish_at = None;
         self.gatling = None;
         self.active_force_ids.clear();
         if let Some(fuel) = &mut self.fuel {
             fuel.consuming = false;
         }
         if let Some(cd) = config.release_cooldown() {
-            self.ready_at = now + std::time::Duration::from_secs_f32(cd);
+            self.ready_at = now + cast_phase::skill_duration(cd);
         }
     }
     fn update(&mut self, config: &SkillConfig, now: Instant) {
@@ -4674,12 +5350,11 @@ impl SkillState {
                 rates,
                 1.0,
             );
+            // Explicit skill requests return the current meter to the owner.
+            self.last_fuel_notice = fuel.amount;
         }
         if let Some(ammunition) = &mut self.ammunition {
-            let elapsed = now.duration_since(self.last_ammo).as_secs_f32();
-            ammunition.amount = (ammunition.amount + elapsed / ammunition.config.interval)
-                .min(f32::from(ammunition.config.amount));
-            self.last_ammo = now;
+            ammunition.advance(now);
         }
         self.last_update = now;
     }
@@ -4689,15 +5364,9 @@ impl SkillState {
     /// frame, so without this the client's magazine stays empty forever.
     pub fn recover_ammunition(&mut self, now: Instant, block_guid: u64) -> Option<Vec<u8>> {
         let ammunition = self.ammunition.as_mut()?;
-        let elapsed = now.duration_since(self.last_ammo).as_secs_f32();
-        if elapsed <= 0.0 {
-            return None;
-        }
-        self.last_ammo = now;
-        let before = ammunition.amount.floor() as u8;
-        ammunition.amount = (ammunition.amount + elapsed / ammunition.config.interval)
-            .min(f32::from(ammunition.config.amount));
-        let after = ammunition.amount.floor() as u8;
+        let before = ammunition.rounds();
+        ammunition.advance(now);
+        let after = ammunition.rounds();
         (after > before).then(|| crate::arena_messages::skill_ammunition(1048, block_guid, after))
     }
 
@@ -4711,27 +5380,32 @@ impl SkillState {
         config: &SkillConfig,
         now: Instant,
         block_guid: u64,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(Vec<u8>, bool)> {
         let rates = config.fuel()?;
         let fuel = self.fuel.as_mut()?;
         let elapsed = now.duration_since(self.last_update).as_secs_f32();
         if elapsed <= 0.0 {
             return None;
         }
-        let before_amount = fuel.amount;
         let before_consuming = fuel.consuming;
         fuel.advance_rates(elapsed, rates, 1.0);
         self.last_update = now;
+        // Accumulate small changes since the last notice. Full and empty
+        // are edges, not reasons to send another Game365 every room tick.
+        let delta = (fuel.amount - self.last_fuel_notice).abs();
         let changed = fuel.consuming != before_consuming
-            || (fuel.amount - before_amount).abs() >= FUEL_SYNC_STEP
-            || fuel.amount <= 0.0
-            || fuel.amount >= rates.amount;
+            || delta >= FUEL_SYNC_STEP
+            || (delta > 0.0 && (fuel.amount <= 0.0 || fuel.amount >= rates.amount));
         changed.then(|| {
-            crate::bot_ai::encode_skill_fuel_update_365(
-                block_guid,
-                fuel.amount,
-                u8::from(fuel.consuming),
-                1.0,
+            self.last_fuel_notice = fuel.amount;
+            (
+                crate::bot_ai::encode_skill_fuel_update_365(
+                    block_guid,
+                    fuel.amount,
+                    u8::from(fuel.consuming),
+                    1.0,
+                ),
+                before_consuming && !fuel.consuming,
             )
         })
     }
@@ -4753,12 +5427,18 @@ impl SkillState {
     pub(crate) fn is_consuming_fuel(&self) -> bool {
         self.fuel.as_ref().is_some_and(|fuel| fuel.consuming)
     }
+
+    /// Circuit lasers 4143 and 4144 have no fuel meter. Their accepted hold
+    /// remains active until release, not until a nonexistent meter drains.
+    pub(crate) fn has_active_ray(&self) -> bool {
+        self.gatling.is_some() && self.fuel.as_ref().is_none_or(|fuel| fuel.consuming)
+    }
     pub fn ammunition_message(&self, block_guid: u64) -> Option<Vec<u8>> {
         self.ammunition.as_ref().map(|ammunition| {
             crate::arena_messages::skill_ammunition(
                 346,
                 block_guid,
-                ammunition.amount.floor() as u8,
+                ammunition.rounds(),
             )
         })
     }

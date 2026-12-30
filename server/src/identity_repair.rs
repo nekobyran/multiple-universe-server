@@ -1,6 +1,40 @@
 //! Arena tank repair requests, completion, and rebuild handling.
 use super::*;
 
+/// Seed a new Skywalker body at half travel. Only raise a pose that would
+/// compress its suspension on creation. Driving remains client simulated.
+pub(super) fn skywalker_spawn(
+    mut pos: [f32; 3],
+    plan: &crate::trial_messages::BlueprintData,
+    catalog: &crate::arena::combat::CombatCatalog,
+    geometry: Option<&crate::arena_geometry::ArenaGeometry>,
+) -> [f32; 3] {
+    let Some(geometry) = geometry else { return pos };
+    let garage = crate::blueprints::garage_mode(plan.id);
+    let mut clearance = 0.0_f32;
+    for block in &plan.plan {
+        if !matches!(block.block_type, 3303070 | 3403070) {
+            continue;
+        }
+        let Some(spec) = catalog.wheel_spec(garage, block.block_type) else { continue };
+        let Some(mounts) = catalog.wheel_positions(garage, block.block_type, 0) else { continue };
+        let [_, y, _] = block.position.as_slice() else { continue };
+        for mount in mounts {
+            let [x, dy, z, ..] = mount.as_slice() else { continue };
+            let Some(local) = crate::arena_bot_runtime::rotate_ortho_position(
+                block.rotation, [*x, *dy, *z],
+            ) else { continue };
+            let reach = (spec.radius + 0.5 * spec.suspension_travel)
+                * crate::arena_bots::WHEEL_SCENE_SCALE;
+            clearance = clearance.max(reach - local[1] - f32::from(*y) * 10.0 + 1.0);
+        }
+    }
+    if clearance > 0.0 && let Some(floor) = geometry.upward_surface_under(pos, 0.5) {
+        pos[1] = pos[1].max(floor + clearance);
+    }
+    pos
+}
+
 impl IdentityCore {
     /// Native repair completion: restore every surviving block to max HP and
     /// emit Game301 for observers. Human and robot entities share the same
@@ -52,6 +86,9 @@ impl IdentityCore {
                     crate::arena::combat::hp_status(block.hp, block.max_hp),
                 ));
             }
+            // Repair keeps the current life. Reapply the surviving shields
+            // after Game1000 re-creates the client's blocks at full charge.
+            frames.extend(member.combat_snapshot(false));
             crate::client_gameplay::upright_snapshot(&mut member.snapshot);
             frames.push(crate::arena_messages::update_pos(
                 guid,
@@ -75,6 +112,9 @@ impl IdentityCore {
         request: crate::arena_bot_runtime::BotPickupRequest,
         now: f64,
     ) -> Result<(), IdentityError> {
+        if self.arena_chat.is_restricted_item(room_id, request.pickup_guid) {
+            return Ok(());
+        }
         let Some(room) = self.rooms.get_mut(room_id) else {
             return Ok(());
         };
@@ -144,7 +184,11 @@ impl IdentityCore {
             .player
             .id
             .get() as u64;
-        let (spawn_position, spawn_rotation) = (spawn.pos, spawn.rotation);
+        let (spawn_position, spawn_rotation) = if matches!(room.match_type(), 600 | 602 | 603 | 604) {
+            self.capture_owner_pose(room_id, guid).ok_or(IdentityError::WrongPhase)?
+        } else {
+            (spawn.pos, spawn.rotation)
+        };
         let room = self
             .rooms
             .get_mut(room_id)
@@ -168,7 +212,10 @@ impl IdentityCore {
         member.health = health;
         member.skills.clear();
         member.barrels.clear();
-        member.snapshot.pos = spawn_position;
+        member.shields.clear();
+        member.snapshot.pos = skywalker_spawn(
+            spawn_position, &member.plan, &self.config.combat, room.geometry.as_deref(),
+        );
         member.snapshot.rotation = spawn_rotation;
         member.snapshot.velocity = [0.0; 3];
         member.snapshot.angular_velocity = [0.0; 3];
@@ -193,6 +240,7 @@ impl IdentityCore {
                 .iter()
                 .map(|(key, block)| crate::arena_messages::combat_hp(guid, *key, block.hp)),
         );
+        frames.extend(member.combat_snapshot(false));
         frames.push(crate::arena_messages::physics(guid, &member.snapshot));
         room.clear_repair_block(guid);
         room.fireguns.clear_owner(ticket);
@@ -274,6 +322,9 @@ impl IdentityCore {
         let kit_id = input.u64()?;
         input.finish()?;
         let room_id = game.arena.ok_or(IdentityError::WrongPhase)?;
+        if !self.online_can_claim_item(room_id, kit_id, game.player) {
+            return Ok(vec![Self::combat_string_frame("没有领取该物品的权限")?]);
+        }
         let guid = game.player.get() as u64;
         let now = unix_millis()? as f64 / 1000.0;
         let Some(room) = self.rooms.get_mut(room_id) else {

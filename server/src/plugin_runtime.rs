@@ -1621,7 +1621,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Take the first file part out of a `multipart/form-data` body so a normal
-                                                                            fn multipart_body<'a>(body: &'a [u8], content_type: &str) -> Option<&'a [u8]> {
+                                                                             fn multipart_body<'a>(body: &'a [u8], content_type: &str) -> Option<&'a [u8]> {
     let boundary = content_type
         .split("boundary=")
         .nth(1)?
