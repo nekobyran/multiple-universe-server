@@ -562,7 +562,7 @@ fn fire_one(
         guid,
         rotation: prepared.rotation,
         frame_cnt: prepared.frame_cnt,
-        ticks_since_update: 0,
+        sync_phase: 0,
         sent_rest: false,
         skin_type: prepared.skin_type,
     };

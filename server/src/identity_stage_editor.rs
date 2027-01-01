@@ -392,11 +392,8 @@ impl IdentityCore {
         if changed {
             let plan = trial.plan();
             if let Some(room_id) = game.arena {
-                let (frames, recipients) =
+                let frames =
                     self.refit_member_plan(room_id, game.ticket, plan, TankUpdateSource::Editor1)?;
-                for ticket in recipients {
-                    self.deliver(ticket, frames.clone())?;
-                }
                 output.extend(frames.into_iter().map(encoded_response));
             } else {
                 let body = crate::arena_messages::update_tank_plan(

@@ -45,6 +45,9 @@ impl IdentityCore {
                 for frame in step.frames {
                     self.broadcast_room(room_id, frame, None)?;
                 }
+                if allowed && !step.owner.is_empty() {
+                    self.deliver(ticket, step.owner)?;
+                }
                 for hit in step.hits {
                     let tick = self.room_hit_tick(
                         room_id,

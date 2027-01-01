@@ -350,9 +350,39 @@ struct MunitionVisual {
     guid: u64,
     rotation: [f32; 4],
     frame_cnt: u32,
-    ticks_since_update: u8,
+    sync_phase: u8,
     sent_rest: bool,
     skin_type: u32,
+}
+
+/// A grenade has a single trajectory, but the receiver's distance sets the
+/// native interpolation interval. Keep the first full pose separate.
+pub(crate) struct GrenadePose {
+    guid: u64,
+    pose: ClientSnapshot,
+    phase: u8,
+    stopped: bool,
+}
+
+impl GrenadePose {
+    pub(crate) fn for_viewer(&self, viewer: [f32; 3]) -> Option<Vec<u8>> {
+        // The five 4100 traces separate all 8,662 follow-up poses at
+        // 100 and 1,000 units in 3D, including shots seen by their owner.
+        let distance_sq: f32 = self.pose.pos.iter().zip(viewer)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+        let interval = if distance_sq < 100.0 * 100.0 {
+            1
+        } else if distance_sq < 1_000.0 * 1_000.0 {
+            3
+        } else {
+            6
+        };
+        // A sleeping body has no later movement update to correct a client
+        // still interpolating the last roll.
+        (self.stopped || self.phase % interval == 0)
+            .then(|| crate::arena_messages::physics_interval(self.guid, &self.pose, interval))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -405,6 +435,10 @@ pub struct RoomMunitions {
     /// Diagnostics: how many `TriangleScene` indexes were built for this room.
     pub mesh_builds: usize,
     owners: BTreeMap<u64, OwnerMunitions>,
+    /// Match each grenade create to the first pose produced by the engine.
+    /// Close-range hits have a create and a deletion but no live pose.
+    grenade_starts: BTreeMap<u64, Vec<u8>>,
+    pub(crate) grenade_poses: Vec<GrenadePose>,
     pub(crate) tracker_pending: tracker::PendingTrackers,
     pub(crate) mortar_pending: mortar::PendingMortars,
     /// Terminal Game349/2176 frames produced by this step.
@@ -828,9 +862,9 @@ pub fn fire_bot_munition(
     )
 }
 
-/// Start an autonomous bomb-projector shot with its observer emitter frames.
+/// Start an autonomous bomb-projector shot and announce its muzzle flash.
 ///
-/// A `None` frame pair means the same authoritative shot was started without
+/// A `None` batch means the same authoritative shot was started without
 /// an emitter and the caller must announce it through the legacy Game1020.
 pub(crate) fn fire_bot_munition_with_visual(
     room: &mut ArenaRoom,
@@ -902,7 +936,7 @@ pub(crate) fn fire_bot_munition_with_visual(
         guid,
         rotation,
         frame_cnt,
-        ticks_since_update: 0,
+        sync_phase: 0,
         sent_rest: false,
         skin_type,
     };
@@ -919,18 +953,14 @@ pub(crate) fn fire_bot_munition_with_visual(
         direction,
         Some(visual),
     )?;
-    let pose = ClientSnapshot {
-        frame_cnt,
-        pos: position,
-        rotation,
-        velocity: normalized.map(|value| value * spec.speed),
-        angular_velocity: [0.0; 3],
-        grounded: 0,
-        in_contact: 0,
-    };
-    let mut frames: Vec<_> = shot.muzzle_action(catalog, config, owner, block).into_iter().collect();
-    frames.extend([create, crate::arena_messages::physics_full(guid, &pose)]);
+    room.munitions.grenade_starts.insert(guid, create);
+    let frames = shot.muzzle_action(catalog, config, owner, block).into_iter().collect();
     Ok((spec, Some(frames)))
+}
+
+pub(crate) enum EmitterStart {
+    Immediate(Vec<u8>, Vec<u8>),
+    FirstStep,
 }
 
 /// Start a player's accepted shot in the same room-owned world as bot shots.
@@ -945,7 +975,7 @@ pub(crate) fn fire_player_munition(
     position: [f32; 3],
     direction: [f32; 3],
     visual: Option<PlayerEmitterVisual<'_>>,
-) -> Result<Option<(Vec<u8>, Vec<u8>)>, &'static str> {
+) -> Result<Option<EmitterStart>, &'static str> {
     let aim = std::array::from_fn::<_, 3, _>(|axis| position[axis] + direction[axis]);
     let intent = BotFireIntent {
         shot_id: crate::bot_ai::ShotId(0),
@@ -960,7 +990,7 @@ pub(crate) fn fire_player_munition(
         guid: crate::world::next_entity_guid(),
         rotation,
         frame_cnt: visual.frame_cnt,
-        ticks_since_update: 0,
+        sync_phase: 0,
         sent_rest: false,
         skin_type: visual.skin_type,
     });
@@ -997,6 +1027,12 @@ pub(crate) fn fire_player_munition(
         extra_args: &extra,
     })
     .expect("the validated emitter action and bounded extra args fit the frame");
+    if weapon.config.is_bomb_projector() {
+        // In 231 recorded shots the first pose was already 1–3 steps past
+        // the muzzle. Do not send a zero-step pose or predict through a wall.
+        munitions.grenade_starts.insert(guid, create);
+        return Ok(Some(EmitterStart::FirstStep));
+    }
     let pose = ClientSnapshot {
         frame_cnt: visual.frame_cnt,
         pos: position,
@@ -1006,7 +1042,7 @@ pub(crate) fn fire_player_munition(
         grounded: 0,
         in_contact: 0,
     };
-    Ok(Some((
+    Ok(Some(EmitterStart::Immediate(
         create,
         crate::arena_messages::physics_full(guid, &pose),
     )))
@@ -1229,6 +1265,7 @@ pub(crate) fn advance_munitions_with_controlled_vehicles(
     collision.cells = grenade::projectile_cells(room, construction.as_ref().map(|(_, p)| &**p));
     let mut events = Vec::new();
     let mut observer_frames = Vec::new();
+    let mut starts = std::mem::take(&mut room.munitions.grenade_starts);
     for (owner, world) in room.munitions.owners.iter_mut() {
         let Some(engine) = world.engine.as_mut() else {
             continue;
@@ -1259,11 +1296,14 @@ pub(crate) fn advance_munitions_with_controlled_vehicles(
                 continue;
             };
             visual.frame_cnt = visual.frame_cnt.wrapping_add(1);
-            visual.ticks_since_update += 1;
-            let interval = if is_tracker { 1 } else { 3 };
-            if visual.ticks_since_update == interval {
-                visual.ticks_since_update = 0;
-                let at_rest = snapshot.kind == crate::munitions::MunitionKind::Grenade
+            let grenade = snapshot.kind == MunitionKind::Grenade;
+            let interval = if grenade { 6 } else if is_tracker { 1 } else { 3 };
+            let start = starts.remove(&visual.guid);
+            // Keep one phase across band changes. After the first pose the
+            // next mid-range update is step 4, and the next distant one step 7.
+            visual.sync_phase = if start.is_some() { 0 } else { (visual.sync_phase + 1) % interval };
+            if grenade || visual.sync_phase == 0 {
+                let at_rest = grenade
                     && snapshot.velocity == [0.0; 3] && snapshot.angular_velocity == [0.0; 3];
                 if at_rest && visual.sent_rest {
                     continue;
@@ -1277,7 +1317,7 @@ pub(crate) fn advance_munitions_with_controlled_vehicles(
                     }
                 }
                 let (rotation, angular_velocity) =
-                    if snapshot.kind == crate::munitions::MunitionKind::Grenade {
+                    if grenade {
                         (snapshot.rotation, snapshot.angular_velocity)
                     } else {
                         (visual.rotation, [0.0; 3])
@@ -1291,13 +1331,28 @@ pub(crate) fn advance_munitions_with_controlled_vehicles(
                     grounded: 0,
                     in_contact: 0,
                 };
-                observer_frames.push((
-                    lifecycle_recipient(*owner, shell.weapon_type),
-                    crate::arena_messages::physics_interval(visual.guid, &pose, interval),
-                ));
+                if let Some(create) = start {
+                    observer_frames.push((0, create));
+                    observer_frames.push((0, crate::arena_messages::physics_full(visual.guid, &pose)));
+                } else if grenade {
+                    room.munitions.grenade_poses.push(GrenadePose {
+                        guid: visual.guid,
+                        pose,
+                        phase: visual.sync_phase,
+                        stopped: at_rest,
+                    });
+                } else {
+                    observer_frames.push((
+                        lifecycle_recipient(*owner, shell.weapon_type),
+                        crate::arena_messages::physics_interval(visual.guid, &pose, interval),
+                    ));
+                }
             }
         }
     }
+    // A body that hit or left the scene in step one has no snapshot. Its
+    // effects and removal still refer to the emitter created for that shot.
+    observer_frames.extend(starts.into_values().map(|create| (0, create)));
     let mut complete = Vec::new();
     let mut frames = Vec::new();
     for (owner, event) in events {

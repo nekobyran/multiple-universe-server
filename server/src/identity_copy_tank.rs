@@ -708,6 +708,8 @@ impl RoomCopyTanks {
             },
         );
         frames.push(broadcast(prepared.update));
+        frames.extend(member.owner_skill_snapshot(catalog, now).into_iter()
+            .map(|body| unicast(prepared.owner, body)));
         frames.extend(health_frames(prepared.owner, member));
         frames.push(broadcast(arena_messages::physics_full(
             prepared.owner,
@@ -795,6 +797,8 @@ impl RoomCopyTanks {
                 .barrels
                 .retain(|guid, _| member.health.values().any(|hp| hp.block_guid == *guid));
             frames.push(broadcast(update));
+            frames.extend(member.owner_skill_snapshot(catalog, now).into_iter()
+                .map(|body| unicast(active.owner, body)));
             frames.extend(health_frames(active.owner, member));
             frames.push(broadcast(arena_messages::physics_full(
                 active.owner,

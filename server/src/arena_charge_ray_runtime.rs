@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use super::charge_ray::{ChargeRay, ChargeRayAction};
+use super::charge_ray::{ChargeRay, ChargeRayAction, ChargeRayPhase};
 use super::charge_ray_hit::{self, ChargeRayExecution};
 use super::raycast::{pack, session, vector};
 use super::{
@@ -17,10 +17,10 @@ use crate::trial_messages::{BlueprintBlock, BlueprintData};
 pub(crate) const WEAPON_TYPE: u32 = 3_704_010;
 const PULSE_INTERVAL: Duration = Duration::from_millis(100);
 const PULSE_COUNT: u32 = 10;
-/// 2023-08-17 player table row 18 (裂空 3704010): each of the eight hits deals
-/// 10 module / 10 core, then the final explosion deals 320 module / 320 core.
-/// The pulse value now comes from the recovered weapon row; this constant is
-/// the separate final blast the same row publishes.
+const FINAL_RECOIL: &str = "recoil_3704010";
+/// The 2023-08-17 table gives 10 damage per pulse and 320 for the final
+/// blast. Use its damage values, but the ten pulses actually observed in
+/// each of the five S4 casts rather than the table's older count of eight.
 pub(crate) const FINAL_BLAST_DAMAGE: u16 = 320;
 
 pub(crate) fn manages(block_type: u32, weapon_type: u32) -> bool {
@@ -35,6 +35,7 @@ pub(crate) fn manages_action(name: &str) -> bool {
             | "raycast_emit_3704010_1"
             | "disable_laser"
             | "raycast_emit_3704010_2"
+            | FINAL_RECOIL
             | "damage_3704010_1"
             | "damage_3704010_3"
     )
@@ -77,6 +78,10 @@ impl ChargeView {
     }
 
     fn frame(self, action: ChargeRayAction, skill_id: u32) -> Vec<u8> {
+        self.action_frame(action.action_type, action.session, skill_id)
+    }
+
+    fn action_frame(self, name: &str, session: u32, skill_id: u32) -> Vec<u8> {
         let extra_args = pack(vec![
             ("barrel_idx".into(), 0_u32.into()),
             ("block_type".into(), WEAPON_TYPE.into()),
@@ -89,7 +94,11 @@ impl ChargeView {
             ("button_aggregate".into(), self.button_aggregate.into()),
             ("skill_id".into(), skill_id.into()),
         ]);
-        let data = match action.action_type {
+        let data = match name {
+            FINAL_RECOIL => pack(vec![
+                ("pos".into(), vector(self.position)),
+                ("dir".into(), vector(self.direction)),
+            ]),
             "raycast_emit_3704010_1" | "raycast_emit_3704010_2" => {
                 pack(vec![("barrel_idx".into(), 0_u32.into())])
             }
@@ -97,12 +106,12 @@ impl ChargeView {
             _ => pack(Vec::new()),
         };
         crate::arena_messages::combat_action(&ActionRecord {
-            action_type: action.action_type.as_bytes().to_vec(),
+            action_type: name.as_bytes().to_vec(),
             attacker: self.attacker,
             block_guid: self.block_guid,
             emit_guid: 0,
             target: 0,
-            session: action.session,
+            session,
             extra_args,
             data,
         })
@@ -202,6 +211,7 @@ impl RoomChargeRays {
 #[derive(Default)]
 pub(crate) struct ChargeStep {
     pub(crate) frames: Vec<Vec<u8>>,
+    pub(crate) owner: Vec<Vec<u8>>,
     pub(crate) hits: Vec<CombatHit>,
 }
 
@@ -235,11 +245,16 @@ impl ChargeSlot {
         ) {
             ChargeRayExecution::Fired {
                 session,
-                phase: _,
+                phase,
                 hit,
             } => {
                 debug_assert_eq!(session, action.session);
                 step.frames.push(self.view.frame(action, self.skill_id));
+                // The two rays have no inline impulse. The native terminal
+                // recoil targets the shooter, even when the last ray misses.
+                if phase == ChargeRayPhase::Final && catalog.client_recoil_action(FINAL_RECOIL) {
+                    step.owner.push(self.view.action_frame(FINAL_RECOIL, session, self.skill_id));
+                }
                 step.hits.extend(hit);
                 true
             }
@@ -313,11 +328,12 @@ pub(crate) fn advance(
     {
         state.stop(&slot.config, now);
         if let Some(cd) = slot.config.release_cooldown() {
-            step.frames.push(crate::arena_messages::skill_cd_start(
+            step.owner.push(crate::arena_messages::skill_cd_start(
                 block_guid,
                 cd,
             ));
         }
+        step.owner.push(super::block_message(352, block_guid));
     }
     step
 }

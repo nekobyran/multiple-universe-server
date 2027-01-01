@@ -2003,10 +2003,10 @@ impl CombatCatalog {
     /// An explicit `recoil_*` start action wins. Several held or tiered
     /// weapons instead carry the same positive impulse directly on the
     /// `raycast_emit` or `emit` row they execute. In particular 4041,
-    /// 4004042, 1004042, 3304010/3304011 and 1204041 have no standalone
-    /// `recoil_*` row. Resolve their actual ray or emitter action so a
-    /// server-owned robot does not lose recoil that the native client applies.
-    /// The base 4040 row really has no recoil value and remains empty.
+    /// 4004042, 1004042, 3304010/3304011 and 1204041 do not declare a
+    /// recoil start action. Read the firing row once for server-owned robots.
+    /// A matching name alone is not a trigger. In particular, recoil_4040
+    /// exists, but the base 4040 ray carries no impulse.
     pub fn recoil(&self, weapon: &EquippedWeapon) -> Option<RecoilImpulse> {
         let inline = |action_id: &str| -> Option<RecoilImpulse> {
             let action = self.actions.get(action_id)?;
@@ -2183,28 +2183,25 @@ impl CombatCatalog {
     pub(crate) fn named_recoil_actions(&self, config: &SkillConfig) -> Vec<String> {
         Self::start_action_ids(config)
             .into_iter()
+            .filter(|action_type| self.client_recoil_action(action_type))
             .map(str::to_owned)
-            .filter(|action_type| {
-                self.actions.get(action_type).is_some_and(|action| {
-                    action.get("template").and_then(serde_json::Value::as_str)
-                        == Some("recoil")
-                        && action
-                            .get("client_perform")
-                            .and_then(serde_json::Value::as_u64)
-                            == Some(1)
-                        && action.get("target").and_then(serde_json::Value::as_str)
-                            == Some("_att_id")
-                })
-            })
             .collect()
     }
 
-    /// Owner and observer copies of the standalone recoil actions named by
-    /// `info_skill.start_action`.
+    fn client_recoil_action(&self, name: &str) -> bool {
+        self.actions.get(name).is_some_and(|action| {
+            action.get("template").and_then(serde_json::Value::as_str) == Some("recoil")
+                && action.get("client_perform").and_then(serde_json::Value::as_u64) == Some(1)
+                && action.get("target").and_then(serde_json::Value::as_str) == Some("_att_id")
+        })
+    }
+
+    /// Standalone recoil actions named by `info_skill.start_action`.
+    /// Each weapon's delivery path selects the recipients.
     ///
     /// The original server sends these as Game1038 with `client_perform=1`.
     /// The receiving client constructs `recoil.Action` and applies
-    /// `barrel_dir_skill * value` at `barrel_pos_skill` to `_att_id`, so the
+    /// `-barrel_dir_skill * value` at `barrel_pos_skill` to `_att_id`, so the
     /// private server must not also add a physics impulse to a real player's
     /// tank. Charge cannons keep their three tiers under an object key and
     /// apply recoil through the selected raycast row's inline value; the bow
@@ -3509,6 +3506,8 @@ pub struct SkillState {
     active_force_ids: std::collections::BTreeSet<u32>,
     last_update: Instant,
     ready_at: Instant,
+    /// An open-ended cast can have a firing interval before its release CD.
+    release_cd_from: Option<Instant>,
     timed_skill_finish_at: Option<Instant>,
     /// `weapon_shield` toggles on each successful 3041. Observers receive the
     /// authoritative Game303 state; the owner's client has already toggled
@@ -4813,22 +4812,21 @@ pub fn handle_request(
                     if let Some((_, _, body)) = emitter.filter(|_| {
                         !guided_missile && !tether_launch && !is_venture_emp && !skill_emitter::manages(weapon.weapon_type_id)
                     }) {
-                        if let Some((create, initial_physics)) = observer_visual {
-                            // The official occupy-play capture contains 17
-                            // owner-fired 4100 shots. The firing device sent
-                            // 3040/3041 and received the server-owned 1042 +
-                            // 110/108 lifecycle and 510 deletion for its own
-                            // owner ID. It received no s2c 1020. Sending both
-                            // a local Game1020 body and this emitter displayed
-                            // a second body with a trailing line, so every
-                            // peer receives only the replicated emitter here.
-                            result.owner.push(create.clone());
-                            result.owner.push(initial_physics.clone());
-                            result.observers.push(create);
-                            result.observers.push(initial_physics);
-                        } else {
-                            result.owner.push(body.clone());
-                            result.observers.push(body);
+                        use crate::arena::volley::EmitterStart;
+                        match observer_visual {
+                            Some(EmitterStart::Immediate(create, pose)) => {
+                                let frames = [create, pose];
+                                result.observers.extend(frames.iter().cloned());
+                                result.owner.extend(frames);
+                            }
+                            // All 24 recorded owner shots end the cast before
+                            // the first replicated body. Game1020 here would
+                            // draw a second local projectile and its trail.
+                            Some(EmitterStart::FirstStep) => {}
+                            None => {
+                                result.owner.push(body.clone());
+                                result.observers.push(body);
+                            }
                         }
                     }
                     if weapon.config.delay_cd == 0
@@ -5128,6 +5126,7 @@ impl SkillState {
             active_force_ids: std::collections::BTreeSet::new(),
             last_update: now,
             ready_at: now,
+            release_cd_from: None,
             timed_skill_finish_at: None,
             shield_enabled: ordinary_shield_on,
             shield,
@@ -5161,6 +5160,7 @@ impl SkillState {
         if let Some(ammunition) = &mut self.ammunition {
             ammunition.consume(now);
         }
+        self.release_cd_from = release_phase.map(|phase| phase.ends_at);
         if let Some(phase) = release_phase
             && (emp::manages(config) || config.component() == Some("skill_camouflage"))
         {
@@ -5340,6 +5340,7 @@ impl SkillState {
             fuel.consuming = false;
         }
         if let Some(cd) = config.release_cooldown() {
+            self.release_cd_from = Some(now);
             self.ready_at = now + cast_phase::skill_duration(cd);
         }
     }

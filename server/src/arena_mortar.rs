@@ -386,7 +386,7 @@ fn spawn_server_munition(
         guid,
         rotation,
         frame_cnt: prepared.frame_cnt.wrapping_add(index),
-        ticks_since_update: 0,
+        sync_phase: 0,
         sent_rest: false,
         skin_type: prepared.skin,
     };

@@ -8932,6 +8932,9 @@ impl IdentityCore {
             .map_err(|_| IdentityError::Protocol)?,
         ];
         let newcomer = Self::remote_peer_entry_frames(member, &self.config.combat, capture_death)?;
+        if capture_death.is_none() {
+            output.extend(member.owner_skill_snapshot(&self.config.combat, Instant::now()));
+        }
         // Provide the owner with the room's initial pose on arena entry.
         output.push(crate::arena_messages::physics_full(
             game.player.get() as u64,
@@ -10617,19 +10620,24 @@ impl IdentityCore {
                 }
                 let recipients = self
                     .rooms
-                    .get(room_id)
+                    .get_mut(room_id)
                     .map(|room| {
                         room.members
-                            .iter()
+                            .iter_mut()
                             .filter(|(_, member)| member.entered)
-                            .map(|(ticket, _)| *ticket)
+                            .map(|(ticket, member)| {
+                                let own = (member.player.id.get() as u64 == guid)
+                                    .then(|| member.owner_skill_snapshot(&self.config.combat, tick_time));
+                                (*ticket, own)
+                            })
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                let mut all = frames;
-                all.push(crate::arena_messages::encode_finish_repair(guid));
-                for ticket in recipients {
-                    self.deliver(ticket, all.clone())?;
+                for (ticket, counters) in recipients {
+                    let mut all = frames.clone();
+                    all.extend(counters.into_iter().flatten());
+                    all.push(crate::arena_messages::encode_finish_repair(guid));
+                    self.deliver(ticket, all)?;
                 }
             }
         }
@@ -12473,6 +12481,7 @@ impl IdentityCore {
                 saved,
                 physics,
                 observer_frames,
+                grenade_poses,
                 recipients,
                 completed,
                 firegun_pulses,
@@ -12896,12 +12905,13 @@ impl IdentityCore {
                     .members
                     .iter()
                     .filter(|(_, member)| member.entered)
-                    .map(|(ticket, member)| (*ticket, member.player.id.get() as u64))
+                    .map(|(ticket, member)| (*ticket, member.player.id.get() as u64, member.snapshot.pos))
                     .collect::<Vec<_>>();
                 (
                     saved,
                     tick.physics,
                     std::mem::take(&mut room.munitions.observer_frames),
+                    std::mem::take(&mut room.munitions.grenade_poses),
                     recipients,
                     completed,
                     firegun_pulses,
@@ -12915,18 +12925,19 @@ impl IdentityCore {
             for request in pickups {
                 self.handle_bot_pickup(room_id, request, now)?;
             }
-            for (ticket, recipient) in recipients {
+            for (ticket, recipient, position) in recipients {
                 let mut frames = saved.clone();
-                if let Some(room) = self.rooms.get(room_id) {
-                    crate::arena::volley::sync_emitter_relations(room, recipient, &mut frames);
-                }
                 frames.extend(physics.iter().cloned());
+                frames.extend(grenade_poses.iter().filter_map(|update| update.for_viewer(position)));
                 frames.extend(
                     observer_frames
                         .iter()
                         .filter(|(owner, _)| *owner != recipient)
                         .map(|(_, body)| body.clone()),
                 );
+                if let Some(room) = self.rooms.get(room_id) {
+                    crate::arena::volley::sync_emitter_relations(room, recipient, &mut frames);
+                }
                 if !frames.is_empty() {
                     self.deliver(ticket, frames)?;
                 }
@@ -13537,7 +13548,10 @@ impl IdentityCore {
                     });
                 }
                 if let Some(ticket) = ticket {
-                    restored.extend(room.members[&ticket].combat_snapshot(false).into_iter().map(|body| {
+                    let member = room.members.get_mut(&ticket).unwrap();
+                    restored.extend(member.owner_skill_snapshot(&self.config.combat, Instant::now())
+                        .into_iter().map(|body| crate::arena_infinite::ArenaFrame { to: Some(guid), body }));
+                    restored.extend(member.combat_snapshot(false).into_iter().map(|body| {
                         crate::arena_infinite::ArenaFrame { to: None, body }
                     }));
                 } else {
@@ -13719,7 +13733,7 @@ impl IdentityCore {
         ticket: crate::arena::MemberId,
         plan: crate::trial_messages::BlueprintData,
         source: crate::trial_messages::TankUpdateSource,
-    ) -> Result<(Vec<Vec<u8>>, Vec<crate::arena::MemberId>), IdentityError> {
+    ) -> Result<Vec<Vec<u8>>, IdentityError> {
         let fresh = self
             .config
             .combat
@@ -13792,13 +13806,18 @@ impl IdentityCore {
             ));
         }
         frames.push(crate::arena_messages::physics(guid, &member.snapshot));
-        let recipients = room
+        let counters = member.owner_skill_snapshot(&self.config.combat, Instant::now());
+        let recipients: Vec<_> = room
             .members
             .iter()
             .filter(|(other, member)| **other != ticket && member.entered)
             .map(|(other, _)| *other)
             .collect();
-        Ok((frames, recipients))
+        for peer in recipients {
+            self.deliver(peer, frames.clone())?;
+        }
+        frames.extend(counters);
+        Ok(frames)
     }
 
     /// Game4002 (empty body) from the scene settings unstuck control.
@@ -18425,7 +18444,8 @@ impl IdentityCore {
                 member.snapshot.pos = identity_repair::skywalker_spawn(
                     member.snapshot.pos, &member.plan, &self.config.combat, room.geometry.as_deref(),
                 );
-                selected.push((*ticket, guid, body, member.snapshot));
+                let counters = member.owner_skill_snapshot(&self.config.combat, Instant::now());
+                selected.push((*ticket, guid, body, member.snapshot, counters));
             }
         }
         if selected.is_empty() {
@@ -18441,7 +18461,7 @@ impl IdentityCore {
             .map(|(ticket, _)| *ticket)
             .collect();
         let mut own = Vec::new();
-        for (ticket, guid, body, snapshot) in selected {
+        for (ticket, guid, body, snapshot, mut owner_frames) in selected {
             let pose = crate::arena_messages::physics_full(guid, &snapshot);
             for recipient in &recipients {
                 if Some(*recipient) == local {
@@ -18451,11 +18471,11 @@ impl IdentityCore {
                     self.deliver(*recipient, vec![body.clone(), pose.clone()])?;
                 }
             }
-            let owner_frames = vec![
+            owner_frames.extend([
                 crate::arena_messages::combat_blueprint_updated(),
                 crate::arena_messages::toggle_simulate(snapshot.frame_cnt, true),
                 crate::arena_messages::client_kinematic(snapshot.frame_cnt, 0),
-            ];
+            ]);
             if Some(ticket) == local {
                 own.extend(owner_frames.into_iter().map(encoded_response));
             } else {
@@ -18752,6 +18772,8 @@ impl IdentityCore {
                 )
                 .map_err(|_| IdentityError::Protocol)?;
                 output.push(encoded_response(body.clone()));
+                output.extend(member.owner_skill_snapshot(&self.config.combat, Instant::now())
+                    .into_iter().map(encoded_response));
                 if matches!(message_id, 4673 | 4675) {
                     output.push(encoded_response(
                         crate::arena_messages::combat_blueprint_updated(),
@@ -18906,15 +18928,12 @@ impl IdentityCore {
             };
             let plan = trial.plan();
             if let Some(room_id) = game.arena {
-                let (frames, recipients) = self.refit_member_plan(
+                let frames = self.refit_member_plan(
                     room_id,
                     game.ticket,
                     plan,
                     crate::trial_messages::TankUpdateSource::Editor1,
                 )?;
-                for ticket in recipients {
-                    self.deliver(ticket, frames.clone())?;
-                }
                 let mut messages: Vec<_> = frames.into_iter().map(encoded_response).collect();
                 if close_panel == 1 {
                     messages.push(encoded_response(crate::arena_messages::editor_close()));
@@ -18973,15 +18992,12 @@ impl IdentityCore {
             member.plan.id
         };
         // Keep momentum and horizontal position when changing the support height.
-        let (mut messages, recipients) = self.refit_member_plan(
+        let mut messages = self.refit_member_plan(
             room_id,
             game.ticket,
             plan,
             crate::trial_messages::TankUpdateSource::Editor1,
         )?;
-        for ticket in recipients {
-            self.deliver(ticket, messages.clone())?;
-        }
         if close_panel == 1 {
             messages.push(crate::arena_messages::editor_close());
         }

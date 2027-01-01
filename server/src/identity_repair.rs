@@ -297,7 +297,7 @@ impl IdentityCore {
         if !repairable {
             return Ok(Vec::new());
         }
-        let (frames, recipients) = self.reset_member_at_spawn(
+        let (mut frames, recipients) = self.reset_member_at_spawn(
             room_id,
             game.ticket,
             None,
@@ -306,6 +306,10 @@ impl IdentityCore {
         for ticket in recipients {
             self.deliver(ticket, frames.clone())?;
         }
+        let member = self.rooms.get_mut(room_id)
+            .and_then(|room| room.members.get_mut(&game.ticket))
+            .ok_or(IdentityError::WrongPhase)?;
+        frames.extend(member.owner_skill_snapshot(&self.config.combat, Instant::now()));
         Ok(frames.into_iter().map(encoded_response).collect())
     }
 
