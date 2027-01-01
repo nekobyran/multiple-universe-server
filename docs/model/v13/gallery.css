@@ -64,10 +64,32 @@ button:disabled { cursor:wait }
 .more { display:inline-flex; align-items:center; gap:8px; margin-top:12px; font-size:14px }
 #more { padding:7px 9px; background:#fff; border:1px solid var(--line); border-radius:8px; color:var(--accent); font-weight:600 }
 #more:focus-visible { outline:3px solid #1169a2 }
+.mood-picker { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:16px }
+.mood-picker label { font-weight:700; font-size:16px }
+#mood { flex:1; min-width:130px; border:1px solid var(--accent); font-weight:600; padding:9px; border-radius:8px; background:white; color:var(--accent) }
+#mood:focus-visible { outline:3px solid #1169a2; outline-offset:2px }
+#moodReset:disabled { cursor:default }
 #title { font-size:clamp(32px,3.9vw,63px) }
 #title em { display:inline-block }
 @media (min-width:901px) and (max-height:850px) { header { height:70px } main { padding:16px 0 } h2 { margin-top:12px } article p { margin:7px 0 } }
 #credit { color:var(--accent); min-height:1.7em }
+#wings {
+  border:0;
+  padding:0;
+  margin:16px 0 0;
+  min-inline-size:0;
+}
+#wings legend { padding:0; margin-bottom:7px; font-size:14px; font-weight:650 }
+#wingModes { display:flex; width:fit-content; border:1px solid var(--line); border-radius:24px; overflow:hidden }
+#wingModes button { border:none; border-radius:0; padding:10px 15px; min-height:42px }
+#wingModes button + button { border-left:1px solid var(--line) }
+#wingModes button[aria-pressed=true] { background:#5a335d }
+#wingModes button:focus-visible { outline:3px solid #a0718b; outline-offset:-4px }
+#wingModes button:not([aria-pressed=true]):hover { background:#f7e6f6; color:#5a335d }
+@media (max-width:420px) {
+  #wingModes button { padding:10px 11px }
+  .stamp { top:61px; left:12px }
+}
 @media(max-width:480px) {
   .stamp { font-size:12px; left:9px }
   .camera { gap:3px }

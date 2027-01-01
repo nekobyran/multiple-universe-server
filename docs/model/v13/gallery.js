@@ -37,6 +37,81 @@ const camera = new THREE.PerspectiveCamera(28, 1, .007, 35)
 let renderer, controls, model, mixer, head, animation, preset, request
 let playing = !matchMedia('(prefers-reduced-motion: reduce)').matches
 let selected = 'Idle'
+const mood = el('mood')
+let expression = new URLSearchParams(location.search).get('expression') || 'auto'
+let face, faceSnapshot, expressionValues
+
+function chooseExpression(code, zoom) {
+  expression = code
+  mood.value = code
+  el('moodReset').disabled = code === 'auto'
+  expressionValues = null
+  if (code !== 'auto') {
+    expressionValues = new Float32Array(face.morphTargetInfluences.length)
+    const weights = model.userData.expressionPresets[code]?.weights || {}
+    for (const [name, weight] of Object.entries(weights)) {
+      expressionValues[face.morphTargetDictionary[name]] = weight
+    }
+    if (zoom) frame('face')
+  }
+  if (location.protocol !== 'file:') {
+    const url = new URL(location.href)
+    if (code === 'auto') url.searchParams.delete('expression')
+    else url.searchParams.set('expression', code)
+    history.replaceState(null, '', url)
+  }
+  document.body.dataset.expression = code
+}
+
+function bindExpressions(poses) {
+  model.userData.expressionPresets = poses
+  face = model.getObjectByName('Face')
+  faceSnapshot = new Float32Array(face.morphTargetInfluences.length)
+  mood.length = 2
+  for (const [code, pose] of Object.entries(poses)) {
+    mood.add(new Option(document.documentElement.lang.startsWith('zh') ? pose.cn : pose.en, code))
+  }
+  mood.disabled = false
+  chooseExpression(expression === 'neutral' || Object.hasOwn(poses, expression) ? expression : 'auto', false)
+}
+let wings = []
+let wingMode = 'auto'
+let wingSize = .002
+let wingMix = 0
+let servo = []
+const deployed = new THREE.Quaternion()
+const prefersStill = matchMedia('(prefers-reduced-motion: reduce)')
+
+function changeWings(mode) {
+  wingMode = mode
+  press('wingModes', mode)
+}
+
+function bindWings(root, config) {
+  wings = []
+  el('wings').hidden = !config
+  wingSize = .002
+  wingMix = 0
+  changeWings('auto')
+  if (!config) return
+  root.traverse(obj => {
+    if (config.roots.includes(obj.userData.name)) wings.push(obj)
+  })
+  if (wings.length !== config.roots.length) throw new Error('Wing joint missing')
+}
+
+function showWings(dt) {
+  if (!servo.length) return
+  const target = wingMode === 'open' ? 1 : .002
+  const step = prefersStill.matches ? 1 : 1 - Math.exp(-dt * 11)
+  wingSize += (target - wingSize) * step
+  wingMix += ((wingMode === 'auto' ? 0 : 1) - wingMix) * step
+  for (const {bone, scale, orientation} of servo) {
+    const size = THREE.MathUtils.lerp(scale.evaluate(animation.time)[0], wingSize, wingMix)
+    bone.scale.setScalar(size)
+    bone.quaternion.fromArray(orientation.evaluate(animation.time)).slerp(deployed, wingMix)
+  }
+}
 let close = false
 let height = 1.7
 const offset = new THREE.Vector3()
@@ -78,11 +153,11 @@ function character(key) {
   el('name').textContent = name
   press('cast', key)
   el('files').replaceChildren()
-  for (const [label, file] of [['GLB · 27 clips', key+'.glb'], ['VRM', key+'.vrm'],
+  for (const [label, file] of [['GLB · 27 + 10', key+'.glb'], ['VRM', key+'.vrm'],
     ['Blender', key+'.blend'], ['High-poly', 'high-'+key+'.blend']]) {
     const link = document.createElement('a')
     link.textContent = label
-    link.href = release + (i < 5 ? 'v13.0/' : 'v13.1/') + 'mu13-' + file
+    link.href = release + 'v13.3/mu13-' + file
     el('files').append(link)
   }
 }
@@ -117,7 +192,7 @@ function follow() {
 
 function frame(mode) {
   preset = mode
-  close = mode !== 'body'
+  close = mode === 'face' || mode === 'above'
   if (!model) return
   const dancing = ['Pirouette', 'PortDeBras', 'Charleston'].includes(selected)
   const airborne = ['Takeoff', 'Land', 'Hover', 'Jump', 'Fly'].includes(selected)
@@ -128,7 +203,7 @@ function frame(mode) {
   if (close) follow()
   else controls.target.set(0, height * (airborne ? .69 : dancing ? .53 : .49), 0)
   camera.position.copy(controls.target)
-  camera.position.z += distance
+  camera.position.z += mode === 'rear' ? -distance : distance
   if (mode === 'above') {
     offset.subVectors(camera.position, controls.target)
     offset.applyAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 4)
@@ -138,6 +213,8 @@ function frame(mode) {
   controls.update()
   el('view').setAttribute('aria-pressed', String(mode === 'face'))
   el('above').setAttribute('aria-pressed', String(mode === 'above'))
+  el('rear').setAttribute('aria-pressed', String(mode === 'rear'))
+  el('reset').setAttribute('aria-pressed', String(mode === 'body'))
 }
 
 function resize() {
@@ -154,7 +231,7 @@ function showTime() {
 }
 
 async function fillLibrary(mesh, key, signal) {
-  const response = await fetch(new URL('./' + key + '.motion', import.meta.url), { signal })
+  const response = await fetch(new URL('./' + key + '.motion?v=13.3', import.meta.url), { signal })
   if (!response.ok) throw new Error('HTTP ' + response.status)
   const raw = await new Response(response.body.pipeThrough(new DecompressionStream('deflate'))).arrayBuffer()
   const size = new DataView(raw).getUint32(0, true)
@@ -165,6 +242,7 @@ async function fillLibrary(mesh, key, signal) {
   const types = {
     rotation: ['quaternion', THREE.QuaternionKeyframeTrack],
     translation: ['position', THREE.VectorKeyframeTrack],
+    scale: ['scale', THREE.VectorKeyframeTrack],
     weights: ['morphTargetInfluences', THREE.NumberKeyframeTrack]
   }
   for (const [title, [timing, tracks]] of Object.entries(metadata)) {
@@ -207,6 +285,10 @@ async function motion(key) {
   }
   mixer.stopAllAction()
   const clip = THREE.AnimationClip.findByName(model.animations, key)
+  servo = wings.map(bone => {
+    const sample = prop => clip.tracks.find(t => t.name === bone.name + '.' + prop).createInterpolant()
+    return {bone, scale: sample('scale'), orientation: sample('quaternion')}
+  })
   animation = mixer.clipAction(clip).reset().play()
   mixer.update(0)
   document.body.dataset.motion = key
@@ -218,7 +300,7 @@ async function motion(key) {
   }
   time.max = clip.duration
   showTime()
-  frame(['Expression', 'Talk'].includes(key) ? 'face' : preset === 'above' ? 'above' : 'body')
+  frame(['Expression', 'Talk'].includes(key) || (expression !== 'auto' && (!preset || preset === 'face')) ? 'face' : ['rear','above'].includes(preset) ? preset : 'body')
 }
 
 function playback() {
@@ -227,6 +309,8 @@ function playback() {
 }
 
 async function load(key) {
+  mood.disabled = el('moodReset').disabled = true
+  expressionValues = null
   if (request) request.abort()
   const pending = new AbortController()
   request = pending
@@ -244,7 +328,7 @@ async function load(key) {
     renderer.clear()
   }
   try {
-    const res = await fetch(new URL('./' + key + '.glb?v=13.1', import.meta.url), {signal: pending.signal})
+    const res = await fetch(new URL('./' + key + '.glb?v=13.3', import.meta.url), {signal: pending.signal})
     if (!res.ok) throw new Error('HTTP ' + res.status)
     const bytes = await res.arrayBuffer()
     if (pending.signal.aborted) return
@@ -255,6 +339,7 @@ async function load(key) {
       return
     }
     model = gltf.scene
+    bindWings(model, gltf.parser.json.extras?.energyWings)
     model.animations = gltf.animations
     model.traverse(obj => {
       if (obj.isSkinnedMesh) obj.frustumCulled = false
@@ -266,6 +351,7 @@ async function load(key) {
     controls.minDistance = height * .19
     controls.maxDistance = height * 6
     mixer = new THREE.AnimationMixer(model)
+    bindExpressions(gltf.parser.json.extras.expressionPresets)
     document.body.dataset.actor = key
     await motion(selected)
     if (pending.signal.aborted) return
@@ -279,6 +365,8 @@ async function load(key) {
 }
 
 function init() {
+  mood.onchange = () => chooseExpression(mood.value, true)
+  el('moodReset').onclick = () => chooseExpression('auto', false)
   buttons('cast', cast, load)
   buttons('moves', motions, motion)
   for (const [key, label] of library) el('more').add(new Option(label, key))
@@ -305,6 +393,10 @@ function init() {
   el('reset').onclick = () => frame('body')
   el('view').onclick = () => frame('face')
   el('above').onclick = () => frame('above')
+  el('rear').onclick = () => frame('rear')
+  for (const control of el('wingModes').children) {
+    control.onclick = () => changeWings(control.dataset.key)
+  }
   play.onclick = () => { playing = !playing; playback() }
   time.oninput = () => {
     animation.time = Math.min(+time.value, +time.max - .00001)
@@ -321,9 +413,18 @@ function init() {
       mixer.update(dt * Number(el('speed').value))
       showTime()
     }
+    showWings(dt)
     if (close) follow()
     controls.update()
+    // Keep the mixer's own values intact, including on paused and constant tracks.
+    if (expressionValues) {
+      faceSnapshot.set(face.morphTargetInfluences)
+      for (const [i, value] of expressionValues.entries()) face.morphTargetInfluences[i] = value
+    }
     renderer.render(scene, camera)
+    if (expressionValues) {
+      for (const [i, value] of faceSnapshot.entries()) face.morphTargetInfluences[i] = value
+    }
   })
   load(key)
 }
